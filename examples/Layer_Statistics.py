@@ -4,21 +4,15 @@ Layer Statistics Tool
 Description: Analyzes project layers and generates comprehensive statistics including feature counts, geometry types, and data summaries
 """
 
-# Qt compatibility imports for PyQt5/PyQt6
-try:
-    from PyQt6.QtWidgets import QMessageBox, QDialog, QVBoxLayout, QTextEdit, QPushButton, QLabel
-    from PyQt6.QtCore import Qt, QTimer
-    from PyQt6.QtGui import QFont
-    QT_VERSION = 6
-except ImportError:
-    from PyQt5.QtWidgets import QMessageBox, QDialog, QVBoxLayout, QTextEdit, QPushButton, QLabel
-    from PyQt5.QtCore import Qt, QTimer
-    from PyQt5.QtGui import QFont
-    QT_VERSION = 5
+from qgis.PyQt.QtWidgets import QMessageBox, QDialog, QVBoxLayout, QTextEdit, QPushButton, QLabel
+from qgis.PyQt.QtCore import QT_VERSION_STR
+from qgis.PyQt.QtGui import QFont
+
+QT_VERSION = int(QT_VERSION_STR.split('.')[0])
 
 from qgis.core import (
     QgsProject, QgsVectorLayer, QgsRasterLayer, 
-    QgsWkbTypes, QgsUnitTypes, QgsMessageLog, Qgis
+    QgsWkbTypes, QgsMessageLog, Qgis
 )
 from qgis.utils import iface
 import time
@@ -45,10 +39,7 @@ class LayerStatisticsDialog(QDialog):
         title = QLabel("📊 Project Layer Statistics")
         title_font = QFont()
         title_font.setPointSize(12)
-        if QT_VERSION == 6:
-            title_font.setWeight(QFont.Weight.Bold)
-        else:
-            title_font.setWeight(QFont.Bold)
+        title_font.setWeight(QFont.Weight.Bold)
         title.setFont(title_font)
         title.setStyleSheet("color: #2E86AB; margin-bottom: 10px;")
         layout.addWidget(title)
@@ -60,6 +51,7 @@ class LayerStatisticsDialog(QDialog):
         self.text_area.setStyleSheet("""
             QTextEdit {
                 background-color: #f8f9fa;
+                color: #212529;
                 border: 1px solid #dee2e6;
                 border-radius: 4px;
                 padding: 8px;
@@ -90,26 +82,14 @@ class LayerStatisticsDialog(QDialog):
         self.setLayout(layout)
     
     def exec_dialog(self):
-        """Execute dialog with Qt version compatibility"""
-        if QT_VERSION == 6:
-            return self.exec()
-        else:
-            return self.exec_()
+        """Show the dialog modally"""
+        return self.exec()
 
 
 def get_geometry_type_name(geometry_type):
     """Get human-readable geometry type name"""
-    geometry_types = {
-        QgsWkbTypes.Point: "Point",
-        QgsWkbTypes.LineString: "Line",
-        QgsWkbTypes.Polygon: "Polygon",
-        QgsWkbTypes.MultiPoint: "MultiPoint",
-        QgsWkbTypes.MultiLineString: "MultiLine",
-        QgsWkbTypes.MultiPolygon: "MultiPolygon",
-        QgsWkbTypes.NoGeometry: "Table (No Geometry)",
-        QgsWkbTypes.Unknown: "Unknown"
-    }
-    return geometry_types.get(geometry_type, f"Type {geometry_type}")
+    name = QgsWkbTypes.displayString(geometry_type)
+    return name or "Table (No Geometry)"
 
 
 def format_file_size(size_bytes):
@@ -293,7 +273,7 @@ def main():
         iface.messageBar().pushMessage(
             "Layer Statistics", 
             "🔄 Analyzing project layers...", 
-            level=Qgis.Info, 
+            level=Qgis.MessageLevel.Info, 
             duration=2
         )
         
@@ -308,14 +288,14 @@ def main():
         QgsMessageLog.logMessage(
             "Layer statistics analysis completed successfully", 
             "Layer Statistics", 
-            Qgis.Success
+            Qgis.MessageLevel.Success
         )
         
         # Show completion message
         iface.messageBar().pushMessage(
             "Layer Statistics", 
             "✅ Analysis completed! Report displayed in dialog.", 
-            level=Qgis.Success, 
+            level=Qgis.MessageLevel.Success, 
             duration=2
         )
         
@@ -326,7 +306,7 @@ def main():
         iface.messageBar().pushMessage(
             "Layer Statistics", 
             error_msg, 
-            level=Qgis.Critical, 
+            level=Qgis.MessageLevel.Critical, 
             duration=5
         )
         
@@ -334,7 +314,7 @@ def main():
         QgsMessageLog.logMessage(
             f"Layer Statistics Error: {str(e)}", 
             "Layer Statistics", 
-            Qgis.Critical
+            Qgis.MessageLevel.Critical
         )
         
         # Show error dialog
