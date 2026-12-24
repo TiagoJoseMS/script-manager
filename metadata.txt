@@ -1,14 +1,14 @@
 [general]
 name=Script Manager
-qgisMinimumVersion=3.0
+qgisMinimumVersion=3.16
 qgisMaximumVersion=4.99
 supportsQt6=True
-description=A PyQGIS script manager for safe execution, debugging, and automation. Features a visual browser with an integrated output console, automatic file monitoring, script validation, and full Qt5/Qt6 support.
-version=1.1.0
-author=Tiago José M. Silva
+description=Organize, check and run PyQGIS scripts from a menu or a visual browser, with real-time output, categories by subfolder and error reporting.
+version=1.2.0
+author=Tiago José M Silva
 email=tiago.moraessilva@hotmail.com
 
-about=Script Manager provides a robust environment for managing, executing, and debugging PyQGIS scripts. Its core features include: a visual script browser with an integrated console to capture print() statements and errors in real-time; a safe execution environment that prevents script failures from crashing QGIS; pre-execution validation to warn against risky code; automatic file monitoring for instant reloading; and a quick access menu for routine tasks. With full Qt5/Qt6 compatibility and multi-language support (EN, PT-BR), it streamlines the development workflow for GIS professionals and developers.
+about=Script Manager lists the PyQGIS scripts of a folder, shows their descriptions and runs them inside QGIS. The script browser has a console that shows print() output and errors while the script runs. The Quick Access menu runs scripts directly, and subfolders become categories. New and changed scripts are detected automatically. Before running a script that changes files, starts external programs or executes dynamic code, the plugin lists those operations and asks for confirmation. Scripts run with the same permissions as QGIS: the check is a warning, not a sandbox, so only run scripts you trust. Interface in English and Brazilian Portuguese. IMPORTANT when updating from 1.1 or older: back up your scripts first (Script Manager > Open Scripts Folder). Those versions kept them inside the plugin folder, which QGIS deletes on every update. From 1.2.0 on they are kept in your QGIS profile.
 
 tracker=https://github.com/TiagoJoseMS/script-manager/issues
 repository=https://github.com/TiagoJoseMS/script-manager
@@ -16,30 +16,33 @@ homepage=https://github.com/TiagoJoseMS/script-manager
 
 icon=icon.png
 
-# Tags for plugin discovery
-tags=python,scripts,automation,pyqgis,debug,console,safe,security,validation,error handling,tools,productivity,management,browser,monitoring,multilingual,professional
+tags=python,scripts,pyqgis,automation,console,debug,tools,productivity,script browser,script runner
 
 category=Scripts
 
 experimental=False
 deprecated=False
 
-# Changelog matching the README.md file
-changelog=Version 1.0 (Initial Release)
-    - ✅ Script browser with detailed information
-    - ✅ Quick access menu system
-    - ✅ Automatic file system monitoring
-    - ✅ Multi-language support (EN, PT-BR)
-    - ✅ Complete Qt5/Qt6 compatibility
-    - ✅ Professional user interface
-    - ✅ Comprehensive error handling
-    - ✅ Automatic script reloading
-    - ✅ Integrated help system
-    - ✅ Safe script execution environment
-    - ✅ Console output capture
+changelog=1.2.0
+    IMPORTANT: back up your scripts BEFORE updating (Script Manager > Open Scripts Folder). Versions up to 1.1 kept them inside the plugin folder, which QGIS deletes on every update. After updating, copy them to the new folder. From this version on, updates no longer affect your scripts.
+    - New: scripts are stored in the QGIS profile, and the folder can be changed (suggested by IAmMalteC)
+    - New: subfolders become categories in the browser and in Quick Access
+    - New: output is shown while the script runs
+    - New: risk check analyses the code, ignoring comments and text, and shows the line numbers
+    - New: scripts with syntax errors are listed with the error instead of disappearing
+    - Changed: the menu is now placed before the Help menu
+    - Changed: output of scripts run from Quick Access goes to the Script Manager tab of the QGIS log
+    - Changed: minimum version is now QGIS 3.16
+    - Fixed: the browser ran risky scripts before showing the warning
+    - Fixed: output printed before an error was lost and appeared in the next run
+    - Fixed: file monitoring continued after disabling the plugin
+    - Fixed: status bar style of QGIS was overwritten
+    - Fixed: calls that failed with Qt6 (QGIS 4)
+    - Fixed: texts hard to read in dark themes
+    1.1.0
+    - Fixed: Refresh List closed the Script Browser
+    1.0
+    - Initial release
 
 hasProcessingProvider=no
-
 server=False
-
-pythonMinimumVersion=3.6

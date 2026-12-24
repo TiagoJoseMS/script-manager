@@ -1,1311 +1,1128 @@
 # -*- coding: utf-8 -*-
 """
 Script Manager Plugin for QGIS
-Monitors and executes PyQGIS scripts automatically with enhanced error handling
-Compatible with both Qt5 and Qt6
+Organizes, checks and runs PyQGIS scripts, showing their output in real time.
+Compatible with Qt5 (QGIS 3) and Qt6 (QGIS 4).
 Author: Tiago José M Silva
 """
 
-import os
-import sys
-import traceback
+import ast
+import configparser
+import importlib
 import io
-import contextlib
-from pathlib import Path
+import os
+import shutil
+import sys
+import time
+import traceback
 
-from qgis.PyQt.QtCore import QTimer, QFileSystemWatcher, pyqtSignal, QObject, QSettings, QT_VERSION_STR
-from qgis.PyQt.QtWidgets import (QApplication, QAction, QMenu, QMessageBox, QDialog, QVBoxLayout, 
-                                QHBoxLayout, QListWidget, QListWidgetItem, QLabel, 
-                                QPushButton, QTextEdit, QSplitter, QWidget, QScrollArea,
-                                QTabWidget, QPlainTextEdit)
-from qgis.PyQt.QtGui import QIcon, QFont, QTextCursor
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import (QT_VERSION_STR, QEventLoop, QFileSystemWatcher, QObject, QTimer, QUrl, Qt,
+                              pyqtSignal)
+from qgis.PyQt.QtGui import QDesktopServices, QFont, QTextCursor
+from qgis.PyQt.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMenu,
+                                 QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QTabWidget,
+                                 QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-QT_VERSION = 6 if QT_VERSION_STR.startswith('6') else 5
+try:
+    from qgis.PyQt.QtGui import QAction
+except ImportError:
+    from qgis.PyQt.QtWidgets import QAction
 
-from qgis.core import QgsMessageLog, Qgis
+from qgis.core import Qgis, QgsApplication, QgsMessageLog, QgsSettings
 from qgis.utils import iface
 
-
-class SafeScriptExecutor:
-    """Script executor with output capture and error handling"""
-    
-    def __init__(self):
-        self.output_buffer = io.StringIO()
-        self.error_buffer = io.StringIO()
-    
-    @contextlib.contextmanager
-    def capture_output(self):
-        """Context manager to capture stdout and stderr"""
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
-        try:
-            sys.stdout = self.output_buffer
-            sys.stderr = self.error_buffer
-            yield
-        finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
-    
-    def get_captured_output(self):
-        """Get captured output and errors"""
-        output = self.output_buffer.getvalue()
-        errors = self.error_buffer.getvalue()
-        
-        self.output_buffer.truncate(0)
-        self.output_buffer.seek(0)
-        self.error_buffer.truncate(0)
-        self.error_buffer.seek(0)
-        
-        return output, errors
-    
-    def validate_script_imports(self, script_content):
-        """Validate script imports for security"""
-        risky_imports = [
-            'subprocess.call',
-            'subprocess.run',
-            'subprocess.Popen',
-            'os.system',
-            'eval(',
-            'exec(',
-            '__import__',
-        ]
-        
-        warnings = []
-        for risky in risky_imports:
-            if risky in script_content:
-                warnings.append(f"⚠️ Potentially risky operation detected: {risky}")
-        
-        return warnings
-    
-    def prepare_safe_namespace(self, script_path):
-        """Prepare a safe execution namespace with necessary imports"""
-        script_globals = {
-            '__name__': '__main__',
-            '__file__': script_path,
-            'QT_VERSION': QT_VERSION,
-        }
-        
-        try:
-            from qgis.core import (
-                QgsProject, QgsVectorLayer, QgsRasterLayer, QgsMessageLog, 
-                Qgis, QgsUnitTypes, QgsWkbTypes, QgsFeature, QgsGeometry,
-                QgsCoordinateReferenceSystem, QgsCoordinateTransform,
-                QgsMapLayerProxyModel, QgsProcessingContext
-            )
-            from qgis.gui import QgsMapCanvas, QgsMapTool
-            from qgis.utils import iface as qgis_iface
-            
-            script_globals.update({
-                'QgsProject': QgsProject,
-                'QgsVectorLayer': QgsVectorLayer,
-                'QgsRasterLayer': QgsRasterLayer,
-                'QgsFeature': QgsFeature,
-                'QgsGeometry': QgsGeometry,
-                'QgsCoordinateReferenceSystem': QgsCoordinateReferenceSystem,
-                'QgsCoordinateTransform': QgsCoordinateTransform,
-                'QgsMessageLog': QgsMessageLog,
-                'QgsUnitTypes': QgsUnitTypes,
-                'QgsWkbTypes': QgsWkbTypes,
-                'QgsMapCanvas': QgsMapCanvas,
-                'QgsMapTool': QgsMapTool,
-                'QgsMapLayerProxyModel': QgsMapLayerProxyModel,
-                'QgsProcessingContext': QgsProcessingContext,
-                'iface': qgis_iface,
-                'Qgis': Qgis,
-            })
-        except ImportError as e:
-            QgsMessageLog.logMessage(f"Warning: Some QGIS imports failed: {str(e)}", 
-                                   "Script Manager", Qgis.Warning)
-        
-        try:
-            from qgis.PyQt.QtWidgets import (QMessageBox, QInputDialog, QFileDialog, 
-                                           QProgressBar, QComboBox, QCheckBox)
-            from qgis.PyQt.QtCore import Qt, QTimer, QThread, pyqtSignal
-            from qgis.PyQt.QtGui import QIcon, QPixmap, QColor
-            
-            script_globals.update({
-                'QMessageBox': QMessageBox,
-                'QInputDialog': QInputDialog,
-                'QFileDialog': QFileDialog,
-                'QProgressBar': QProgressBar,
-                'QComboBox': QComboBox,
-                'QCheckBox': QCheckBox,
-                'Qt': Qt,
-                'QTimer': QTimer,
-                'QThread': QThread,
-                'pyqtSignal': pyqtSignal,
-                'QIcon': QIcon,
-                'QPixmap': QPixmap,
-                'QColor': QColor
-            })
-        except ImportError as e:
-            QgsMessageLog.logMessage(f"Warning: Some Qt imports failed: {str(e)}", 
-                                   "Script Manager", Qgis.Warning)
-        
-        try:
-            import json, math, datetime, re
-            script_globals.update({
-                'json': json,
-                'math': math,
-                'datetime': datetime,
-                're': re,
-            })
-        except ImportError as e:
-            QgsMessageLog.logMessage(f"Warning: Some standard library imports failed: {str(e)}", 
-                                   "Script Manager", Qgis.Warning)
-        
-        return script_globals
+QT_VERSION = int(QT_VERSION_STR.split('.')[0])
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_TAG = "Script Manager"
+SETTINGS_KEY = "ScriptManager/scripts_dir"
+USER_ROLE = Qt.ItemDataRole.UserRole
 
 
-class QtCompat:
-    """Qt compatibility helper for Qt5/Qt6 differences"""
-    
-    @staticmethod
-    def get_user_role():
-        if QT_VERSION == 6:
-            return Qt.ItemDataRole.UserRole
-        else:
-            return Qt.UserRole
-    
-    @staticmethod
-    def get_horizontal():
-        if QT_VERSION == 6:
-            return Qt.Orientation.Horizontal
-        else:
-            return Qt.Horizontal
-    
-    @staticmethod
-    def get_rich_text():
-        if QT_VERSION == 6:
-            return Qt.TextFormat.RichText
-        else:
-            return Qt.RichText
-    
-    @staticmethod
-    def get_font_weight_bold():
-        if QT_VERSION == 6:
-            return QFont.Weight.Bold
-        else:
-            return QFont.Bold
-    
-    @staticmethod
-    def exec_dialog(dialog):
-        if QT_VERSION == 6:
-            return dialog.exec()
-        else:
-            return dialog.exec_()
+def _message_level(name):
+    enum = getattr(Qgis, 'MessageLevel', None)
+    if enum is not None and hasattr(enum, name):
+        return getattr(enum, name)
+    return getattr(Qgis, name)
 
 
-class Translator:
-    """Translation manager for the Script Manager plugin"""
-    
-    def __init__(self):
-        self.current_language = self.detect_qgis_language()
-        self.translations = self.load_translations()
-    
-    def detect_qgis_language(self):
+LEVEL_INFO = _message_level('Info')
+LEVEL_WARNING = _message_level('Warning')
+LEVEL_CRITICAL = _message_level('Critical')
+LEVEL_SUCCESS = _message_level('Success')
+
+
+def log(message, level=LEVEL_INFO):
+    QgsMessageLog.logMessage(message, LOG_TAG, level)
+
+
+def bold_font(widget, size=None):
+    font = QFont(widget.font())
+    font.setBold(True)
+    if size:
+        font.setPointSize(size)
+    return font
+
+
+def plugin_version():
+    parser = configparser.RawConfigParser()
+    try:
+        parser.read(os.path.join(PLUGIN_DIR, 'metadata.txt'), encoding='utf-8')
+        return parser.get('general', 'version')
+    except Exception:
+        return ''
+
+
+TRANSLATIONS = {
+    'en': {
+        'script_manager': 'Script Manager',
+        'script_browser': 'Script Browser',
+        'quick_access': 'Quick Access',
+        'reload_scripts': 'Reload Scripts',
+        'open_scripts_folder': 'Open Scripts Folder',
+        'scripts_folder_settings': 'Scripts Folder...',
+        'about': 'About',
+        'no_scripts_found': 'No scripts found',
+        'available_scripts': 'Available Scripts',
+        'scripts_found': 'scripts found',
+        'select_script': 'Select a script',
+        'description': 'Description',
+        'location': 'Location',
+        'file': 'File',
+        'category': 'Category',
+        'default_description': 'PyQGIS script',
+        'execute_script': 'Execute Script',
+        'running': 'Running...',
+        'refresh_list': 'Refresh List',
+        'open_folder': 'Open Folder',
+        'close': 'Close',
+        'output': 'Output',
+        'console_output': 'Console Output',
+        'clear_output': 'Clear Output',
+        'console_placeholder': 'The output of the script (print() and errors) will appear here while it runs.',
+        'executing': 'Executing: {name}',
+        'path': 'Path: {path}',
+        'risky_accepted': 'Potentially risky operations (run confirmed by the user):',
+        'execution_ok': 'Finished successfully in {seconds:.2f} s',
+        'execution_failed': 'Finished with errors in {seconds:.2f} s',
+        'execution_cancelled': 'Execution cancelled by the user',
+        'script_executed': 'Script executed: {name}',
+        'script_failed': 'Error executing script: {name}',
+        'script_cancelled': 'Execution cancelled: {name}',
+        'scripts_reloaded': 'Scripts reloaded ({count})',
+        'no_scripts_warning': 'No scripts found in the scripts folder',
+        'error_opening_folder': 'Could not open the folder',
+        'output_captured': 'Output of {name}',
+        'risk_title': 'Potentially risky operations',
+        'risk_intro': 'This script uses operations that can change files, run external programs or execute dynamic code:',
+        'risk_question': 'Do you want to run it anyway?',
+        'risk_line': 'Line {line}: {name}()',
+        'syntax_error': 'syntax error',
+        'syntax_error_desc': 'This script cannot be run because it has a syntax error:',
+        'folder_dialog_title': 'Scripts Folder',
+        'folder_current': 'Scripts are read from this folder:',
+        'folder_hint': 'The default folder is inside your QGIS profile, so your scripts are kept when the plugin is updated.',
+        'folder_change': 'Change...',
+        'folder_default': 'Restore Default',
+        'folder_choose': 'Choose the scripts folder',
+        'folder_updated': 'Scripts folder set to {path}',
+        'folder_not_writable': 'The selected folder cannot be written to:\n{path}',
+        'folder_missing': 'The configured scripts folder was not found ({path}). Using the default folder.',
+        'migrated': '{count} script(s) copied from the old plugin folder to {path}',
+        'error': 'Error',
+        'script_error': 'Script Error',
+        'check_log': 'See the Script Manager tab of the QGIS log for details.',
+        'tooltip_browser': 'Browse scripts, read their descriptions and run them with output capture',
+        'tooltip_reload': 'Read the scripts folder again',
+        'tooltip_folder': 'Open the folder where the scripts are stored',
+        'tooltip_folder_settings': 'Choose where the scripts are stored',
+        'tooltip_about': 'Information about Script Manager',
+        'about_subtitle': 'Organize, check and run PyQGIS scripts',
+        'about_description': 'Script Manager lists the PyQGIS scripts of a folder, shows their descriptions and runs them inside QGIS, capturing print() output and errors.',
+        'key_features': 'Features',
+        'feature_browser': '<b>Script Browser:</b> descriptions, real-time output console and detailed error messages',
+        'feature_quick': '<b>Quick Access:</b> run scripts straight from the menu; subfolders become submenus',
+        'feature_monitor': '<b>Automatic monitoring:</b> new and changed scripts are detected automatically',
+        'feature_check': '<b>Risk check:</b> warns before running scripts that change files, run external programs or execute dynamic code',
+        'feature_errors': '<b>Error handling:</b> errors are caught and reported without closing QGIS',
+        'feature_folder': '<b>Configurable folder:</b> by default in your QGIS profile, kept across plugin updates',
+        'note_trust': 'Scripts run with the same permissions as QGIS. The risk check is a warning, not a sandbox: only run scripts you trust.',
+        'scripts_location': 'Scripts folder',
+        'currently_loaded': 'Scripts loaded',
+        'getting_started': 'Getting started',
+        'getting_started_1': 'Put your .py files in the scripts folder (subfolders become categories).',
+        'getting_started_2': 'Use "Script Browser" to read descriptions and run scripts with output capture.',
+        'getting_started_3': 'Use "Quick Access" to run a script straight from the menu.',
+        'getting_started_4': 'Add a "Description:" line to the docstring to describe the script.',
+        'script_format': 'Script format example',
+    },
+    'pt_BR': {
+        'script_manager': 'Gerenciador de Scripts',
+        'script_browser': 'Navegador de Scripts',
+        'quick_access': 'Acesso Rápido',
+        'reload_scripts': 'Recarregar Scripts',
+        'open_scripts_folder': 'Abrir Pasta de Scripts',
+        'scripts_folder_settings': 'Pasta de Scripts...',
+        'about': 'Sobre',
+        'no_scripts_found': 'Nenhum script encontrado',
+        'available_scripts': 'Scripts Disponíveis',
+        'scripts_found': 'scripts encontrados',
+        'select_script': 'Selecione um script',
+        'description': 'Descrição',
+        'location': 'Localização',
+        'file': 'Arquivo',
+        'category': 'Categoria',
+        'default_description': 'Script PyQGIS',
+        'execute_script': 'Executar Script',
+        'running': 'Executando...',
+        'refresh_list': 'Atualizar Lista',
+        'open_folder': 'Abrir Pasta',
+        'close': 'Fechar',
+        'output': 'Saída',
+        'console_output': 'Saída do Console',
+        'clear_output': 'Limpar Saída',
+        'console_placeholder': 'A saída do script (print() e erros) aparece aqui enquanto ele roda.',
+        'executing': 'Executando: {name}',
+        'path': 'Caminho: {path}',
+        'risky_accepted': 'Operações potencialmente arriscadas (execução confirmada pelo usuário):',
+        'execution_ok': 'Concluído com sucesso em {seconds:.2f} s',
+        'execution_failed': 'Concluído com erros em {seconds:.2f} s',
+        'execution_cancelled': 'Execução cancelada pelo usuário',
+        'script_executed': 'Script executado: {name}',
+        'script_failed': 'Erro ao executar o script: {name}',
+        'script_cancelled': 'Execução cancelada: {name}',
+        'scripts_reloaded': 'Scripts recarregados ({count})',
+        'no_scripts_warning': 'Nenhum script encontrado na pasta de scripts',
+        'error_opening_folder': 'Não foi possível abrir a pasta',
+        'output_captured': 'Saída de {name}',
+        'risk_title': 'Operações potencialmente arriscadas',
+        'risk_intro': 'Este script usa operações que podem alterar arquivos, executar programas externos ou executar código dinâmico:',
+        'risk_question': 'Deseja executá-lo mesmo assim?',
+        'risk_line': 'Linha {line}: {name}()',
+        'syntax_error': 'erro de sintaxe',
+        'syntax_error_desc': 'Este script não pode ser executado porque tem um erro de sintaxe:',
+        'folder_dialog_title': 'Pasta de Scripts',
+        'folder_current': 'Os scripts são lidos desta pasta:',
+        'folder_hint': 'A pasta padrão fica no seu perfil do QGIS, então seus scripts são mantidos quando o plugin é atualizado.',
+        'folder_change': 'Alterar...',
+        'folder_default': 'Restaurar Padrão',
+        'folder_choose': 'Escolha a pasta de scripts',
+        'folder_updated': 'Pasta de scripts definida como {path}',
+        'folder_not_writable': 'Não é possível gravar na pasta escolhida:\n{path}',
+        'folder_missing': 'A pasta de scripts configurada não foi encontrada ({path}). Usando a pasta padrão.',
+        'migrated': '{count} script(s) copiado(s) da pasta antiga do plugin para {path}',
+        'error': 'Erro',
+        'script_error': 'Erro no Script',
+        'check_log': 'Veja a aba Script Manager do log do QGIS para mais detalhes.',
+        'tooltip_browser': 'Navegar pelos scripts, ler as descrições e executá-los com captura de saída',
+        'tooltip_reload': 'Ler a pasta de scripts novamente',
+        'tooltip_folder': 'Abrir a pasta onde os scripts ficam guardados',
+        'tooltip_folder_settings': 'Escolher onde os scripts ficam guardados',
+        'tooltip_about': 'Informações sobre o Gerenciador de Scripts',
+        'about_subtitle': 'Organize, verifique e execute scripts PyQGIS',
+        'about_description': 'O Gerenciador de Scripts lista os scripts PyQGIS de uma pasta, mostra suas descrições e os executa dentro do QGIS, capturando a saída de print() e os erros.',
+        'key_features': 'Recursos',
+        'feature_browser': '<b>Navegador de Scripts:</b> descrições, console de saída em tempo real e mensagens de erro detalhadas',
+        'feature_quick': '<b>Acesso Rápido:</b> execute scripts direto do menu; subpastas viram submenus',
+        'feature_monitor': '<b>Monitoramento automático:</b> scripts novos e alterados são detectados automaticamente',
+        'feature_check': '<b>Verificação de risco:</b> avisa antes de executar scripts que alteram arquivos, executam programas externos ou executam código dinâmico',
+        'feature_errors': '<b>Tratamento de erros:</b> os erros são capturados e informados sem fechar o QGIS',
+        'feature_folder': '<b>Pasta configurável:</b> por padrão no seu perfil do QGIS, mantida entre atualizações do plugin',
+        'note_trust': 'Os scripts rodam com as mesmas permissões do QGIS. A verificação de risco é um aviso, não um isolamento: execute apenas scripts de confiança.',
+        'scripts_location': 'Pasta de scripts',
+        'currently_loaded': 'Scripts carregados',
+        'getting_started': 'Como começar',
+        'getting_started_1': 'Coloque seus arquivos .py na pasta de scripts (subpastas viram categorias).',
+        'getting_started_2': 'Use o "Navegador de Scripts" para ler as descrições e executar scripts com captura de saída.',
+        'getting_started_3': 'Use o "Acesso Rápido" para executar um script direto do menu.',
+        'getting_started_4': 'Inclua uma linha "Descrição:" na docstring para descrever o script.',
+        'script_format': 'Exemplo de formato de script',
+    },
+}
+
+
+def _detect_language():
+    locale = ''
+    try:
+        locale = QgsApplication.locale() or ''
+    except Exception:
+        pass
+    if not locale:
         try:
-            settings = QSettings()
-            locale = settings.value('locale/userLocale', 'en_US')
-            language = locale[:2].lower()
-            
-            language_map = {
-                'pt': 'pt_BR',
-                'es': 'es_ES',
-                'fr': 'fr_FR',
-                'de': 'de_DE',
-                'it': 'it_IT',
-            }
-            
-            return language_map.get(language, language)
-            
+            locale = QgsSettings().value('locale/userLocale', '', type=str) or ''
         except Exception:
-            return 'en'
-    
-    def load_translations(self):
-        return {
-            'en': {
-                'script_manager': 'Script Manager',
-                'script_browser': 'Script Browser',
-                'quick_access': 'Quick Access',
-                'reload_scripts': 'Reload Scripts',
-                'open_scripts_folder': 'Open Scripts Folder',
-                'about': 'About',
-                'no_scripts_found': 'No scripts found',
-                'available_scripts': 'Available Scripts',
-                'scripts_found': 'scripts found',
-                'scripts': 'Scripts:',
-                'select_script': 'Select a script',
-                'description': 'Description:',
-                'location': 'Location:',
-                'file': 'File:',
-                'execute_script': 'Execute Script',
-                'refresh_list': 'Refresh List',
-                'open_folder': 'Open Folder',
-                'close': 'Close',
-                'no_script_selected': 'No script selected',
-                'output': 'Output',
-                'console_output': 'Console Output',
-                'clear_output': 'Clear Output',
-                'warnings': 'Warnings',
-                'script_executed': 'Script executed successfully!',
-                'script_executed_warnings': 'Script executed with warnings',
-                'error_executing': 'Error executing script',
-                'scripts_reloaded': 'Scripts reloaded',
-                'browser_opened': 'Browser opened with',
-                'no_scripts_warning': 'No scripts found in folder',
-                'error_opening_folder': 'Error opening folder',
-                'output_captured': 'Output captured from script',
-                'about_title': 'Script Manager v1.0',
-                'about_subtitle': 'PyQGIS Script Management Plugin',
-                'about_description': 'The Script Manager plugin provides an intuitive interface for organizing and executing PyQGIS scripts within QGIS.',
-                'key_features': 'Key Features:',
-                'feature_browser': 'Script Browser with output capture and detailed error reporting',
-                'feature_quick': 'Quick Access menu with hover tooltips for fast script execution',
-                'feature_monitor': 'Auto-monitoring: Automatically detects new scripts and file changes',
-                'feature_management': 'Easy Management: Direct access to scripts folder and reload functionality',
-                'feature_safety': 'Safe Execution: Script validation and error handling',
-                'feature_output_capture': 'Output Capture: All print statements are captured and displayed',
-                'feature_crash_prevention': 'Crash Prevention: Safe execution environment with error handling',
-                'feature_script_validation': 'Script Validation: Pre-execution checks for security',
-                'scripts_location': 'Scripts Location:',
-                'currently_loaded': 'Currently loaded:',
-                'getting_started': 'Getting Started:',
-                'getting_started_1': '1. Click "Script Browser" to explore available scripts',
-                'getting_started_2': '2. Use "Quick Access" for fast script execution',
-                'getting_started_3': '3. Place your .py files in the scripts folder',
-                'getting_started_4': '4. Use "Reload Scripts" to refresh the list',
-                'getting_started_5': '5. Use print() statements in your scripts for output capture',
-                'script_format': 'Script Format Example:',
-                'error': 'Error',
-                'script_error': 'Script Error',
-                'validation_warnings': 'Script Validation Warnings',
-                'check_log': 'Check QGIS log for more details.',
-                'tooltip_browser': 'Open browser with detailed script descriptions and output capture',
-                'tooltip_reload': 'Reload all scripts from folder',
-                'tooltip_folder': 'Open the folder where scripts are stored',
-                'tooltip_about': 'Information about Script Manager'
-            },
-            
-            'pt_BR': {
-                'script_manager': 'Gerenciador de Scripts',
-                'script_browser': 'Navegador de Scripts',
-                'quick_access': 'Acesso Rápido',
-                'reload_scripts': 'Recarregar Scripts',
-                'open_scripts_folder': 'Abrir Pasta de Scripts',
-                'about': 'Sobre',
-                'no_scripts_found': 'Nenhum script encontrado',
-                'available_scripts': 'Scripts Disponíveis',
-                'scripts_found': 'scripts encontrados',
-                'scripts': 'Scripts:',
-                'select_script': 'Selecione um script',
-                'description': 'Descrição:',
-                'location': 'Localização:',
-                'file': 'Arquivo:',
-                'execute_script': 'Executar Script',
-                'refresh_list': 'Atualizar Lista',
-                'open_folder': 'Abrir Pasta',
-                'close': 'Fechar',
-                'no_script_selected': 'Nenhum script selecionado',
-                'output': 'Saída',
-                'console_output': 'Saída do Console',
-                'clear_output': 'Limpar Saída',
-                'warnings': 'Avisos',
-                'script_executed': 'Script executado com sucesso!',
-                'script_executed_warnings': 'Script executado com avisos',
-                'error_executing': 'Erro ao executar script',
-                'scripts_reloaded': 'Scripts recarregados',
-                'browser_opened': 'Navegador aberto com',
-                'no_scripts_warning': 'Nenhum script encontrado na pasta',
-                'error_opening_folder': 'Erro ao abrir pasta',
-                'output_captured': 'Saída capturada do script',
-                'about_title': 'Gerenciador de Scripts v1.0',
-                'about_subtitle': 'Plugin de Gerenciamento de Scripts PyQGIS',
-                'about_description': 'O plugin Gerenciador de Scripts fornece uma interface intuitiva para organizar e executar scripts PyQGIS dentro do QGIS.',
-                'key_features': 'Principais Recursos:',
-                'feature_browser': 'Navegador de Scripts com captura de saída e relatório detalhado de erros',
-                'feature_quick': 'Menu de Acesso Rápido com dicas ao passar o mouse para execução rápida',
-                'feature_monitor': 'Monitoramento Automático: Detecta automaticamente novos scripts e mudanças',
-                'feature_management': 'Gerenciamento Fácil: Acesso direto à pasta de scripts e funcionalidade de recarregamento',
-                'feature_safety': 'Execução Segura: Validação de script e tratamento de erros',
-                'feature_output_capture': 'Captura de Saída: Todas as mensagens print são capturadas e exibidas',
-                'feature_crash_prevention': 'Prevenção de Crashes: Ambiente de execução seguro com tratamento de erros',
-                'feature_script_validation': 'Validação de Scripts: Verificações pré-execução para segurança',
-                'scripts_location': 'Localização dos Scripts:',
-                'currently_loaded': 'Atualmente carregados:',
-                'getting_started': 'Como Começar:',
-                'getting_started_1': '1. Clique em "Navegador de Scripts" para explorar scripts disponíveis',
-                'getting_started_2': '2. Use "Acesso Rápido" para execução rápida de scripts',
-                'getting_started_3': '3. Coloque seus arquivos .py na pasta de scripts',
-                'getting_started_4': '4. Use "Recarregar Scripts" para atualizar a lista',
-                'getting_started_5': '5. Use comandos print() nos seus scripts para captura de saída',
-                'script_format': 'Exemplo de Formato de Script:',
-                'error': 'Erro',
-                'script_error': 'Erro no Script',
-                'validation_warnings': 'Avisos de Validação do Script',
-                'check_log': 'Verifique o log do QGIS para mais detalhes.',
-                'tooltip_browser': 'Abrir navegador com descrições detalhadas dos scripts e captura de saída',
-                'tooltip_reload': 'Recarregar todos os scripts da pasta',
-                'tooltip_folder': 'Abrir a pasta onde os scripts são armazenados',
-                'tooltip_about': 'Informações sobre o Gerenciador de Scripts'
-            }
-        }
-    
-    def tr(self, key, fallback=None):
-        if fallback is None:
-            fallback = key
-        
-        if self.current_language in self.translations:
-            return self.translations[self.current_language].get(key, fallback)
-        
-        if 'en' in self.translations:
-            return self.translations['en'].get(key, fallback)
-        
-        return fallback
+            locale = ''
+    return 'pt_BR' if locale.lower().startswith('pt') else 'en'
 
 
-_translator = Translator()
+_LANGUAGE = _detect_language()
 
-def tr(key, fallback=None):
-    return _translator.tr(key, fallback)
+
+def tr(key, **kwargs):
+    text = TRANSLATIONS.get(_LANGUAGE, {}).get(key) or TRANSLATIONS['en'].get(key, key)
+    return text.format(**kwargs) if kwargs else text
+
+
+DESCRIPTION_LABELS = ('description', 'descrição', 'descricao', 'descripción', 'descripcion')
+
+
+def extract_description(content, tree):
+    doc = ast.get_docstring(tree) if tree is not None else None
+    comments = '\n'.join(line for line in content.splitlines() if line.lstrip().startswith('#'))
+    sources = [doc, comments] if doc else [comments]
+    if tree is None:
+        sources.append(content)
+    for text in sources:
+        for line in text.splitlines():
+            stripped = line.strip().lstrip('#').strip()
+            lowered = stripped.lower()
+            for label in DESCRIPTION_LABELS:
+                if lowered.startswith(label + ':'):
+                    value = stripped[len(label) + 1:].strip().strip('"\'').strip()
+                    if value:
+                        return value
+    if doc:
+        for line in doc.splitlines():
+            if line.strip():
+                return line.strip()
+    return ''
+
+
+RISKY_CALLS = {
+    'eval', 'exec', 'compile', '__import__', 'importlib.import_module',
+    'os.system', 'os.popen', 'os.startfile', 'os.remove', 'os.unlink', 'os.rmdir', 'os.removedirs',
+    'shutil.rmtree', 'shutil.move',
+}
+RISKY_MODULES = ('subprocess', 'ctypes')
+
+
+def _dotted_name(node, aliases):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(aliases.get(node.id, node.id))
+    return '.'.join(reversed(parts))
+
+
+def find_risky_operations(tree):
+    if tree is None:
+        return []
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+                else:
+                    root = alias.name.split('.')[0]
+                    aliases[root] = root
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = _dotted_name(node.func, aliases)
+            if name and (name in RISKY_CALLS or name.split('.')[0] in RISKY_MODULES):
+                found.add((node.lineno, name))
+    return sorted(found)
+
+
+def read_script_info(path, root):
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as handle:
+            content = handle.read()
+    except OSError as e:
+        log(f"Could not read {path}: {e}", LEVEL_WARNING)
+        return None
+    error = None
+    tree = None
+    try:
+        tree = ast.parse(content, filename=path)
+    except SyntaxError as e:
+        error = f"{e.msg} (line {e.lineno})"
+        log(f"Syntax error in {path}: {error}", LEVEL_WARNING)
+    rel = os.path.relpath(path, root)
+    category = os.path.dirname(rel).replace(os.sep, ' / ')
+    name = os.path.splitext(os.path.basename(path))[0].replace('_', ' ').strip()
+    return {
+        'key': rel,
+        'name': name,
+        'path': path,
+        'category': category,
+        'description': extract_description(content, tree) or tr('default_description'),
+        'error': error,
+    }
+
+
+def discover_scripts(root):
+    scripts = {}
+    if not os.path.isdir(root):
+        return scripts
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(('.', '__')))
+        for filename in sorted(filenames):
+            if filename.endswith('.py') and not filename.startswith('__'):
+                info = read_script_info(os.path.join(dirpath, filename), root)
+                if info:
+                    scripts[info['key']] = info
+    return scripts
+
+
+NAMESPACE_IMPORTS = (
+    ('qgis.core', ('QgsProject', 'QgsVectorLayer', 'QgsRasterLayer', 'QgsFeature', 'QgsGeometry',
+                   'QgsCoordinateReferenceSystem', 'QgsCoordinateTransform', 'QgsMessageLog', 'QgsUnitTypes',
+                   'QgsWkbTypes', 'QgsMapLayerProxyModel', 'QgsProcessingContext', 'Qgis')),
+    ('qgis.gui', ('QgsMapCanvas', 'QgsMapTool')),
+    ('qgis.PyQt.QtWidgets', ('QMessageBox', 'QInputDialog', 'QFileDialog', 'QProgressBar', 'QComboBox',
+                             'QCheckBox')),
+    ('qgis.PyQt.QtCore', ('Qt', 'QTimer', 'QThread', 'pyqtSignal')),
+    ('qgis.PyQt.QtGui', ('QIcon', 'QPixmap', 'QColor')),
+)
+
+
+def build_namespace(path):
+    namespace = {'__name__': '__main__', '__file__': path, 'QT_VERSION': QT_VERSION, 'iface': iface}
+    for module_name, names in NAMESPACE_IMPORTS:
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        for name in names:
+            if hasattr(module, name):
+                namespace[name] = getattr(module, name)
+    for module_name in ('json', 'math', 'datetime', 're'):
+        namespace[module_name] = importlib.import_module(module_name)
+    return namespace
+
+
+class OutputStream(io.TextIOBase):
+    encoding = 'utf-8'
+
+    def __init__(self, callback, is_error=False):
+        super().__init__()
+        self._callback = callback
+        self._is_error = is_error
+        self._parts = []
+
+    def write(self, text):
+        if text:
+            self._parts.append(text)
+            if self._callback:
+                self._callback(text, self._is_error)
+        return len(text)
+
+    def writable(self):
+        return True
+
+    def flush(self):
+        pass
+
+    def getvalue(self):
+        return ''.join(self._parts)
+
+
+def _script_traceback(path):
+    exc_type, exc, tb = sys.exc_info()
+    this_file = os.path.abspath(__file__)
+    frames = [f for f in traceback.extract_tb(tb) if os.path.abspath(f.filename) != this_file]
+    text = ''.join(traceback.format_exception_only(exc_type, exc))
+    if frames:
+        text = 'Traceback (most recent call last):\n' + ''.join(traceback.format_list(frames)) + text
+    return text
+
+
+def confirm_risky(parent, risky):
+    lines = '\n'.join(tr('risk_line', line=line, name=name) for line, name in risky)
+    yes = QMessageBox.StandardButton.Yes
+    no = QMessageBox.StandardButton.No
+    reply = QMessageBox.question(parent, tr('risk_title'),
+                                 f"{tr('risk_intro')}\n\n{lines}\n\n{tr('risk_question')}", yes | no, no)
+    return reply == yes
+
+
+def run_script(info, parent=None, sink=None):
+    result = {'success': False, 'cancelled': False, 'output': '', 'errors': '', 'risky': [], 'seconds': 0.0}
+    path = info['path']
+    try:
+        with open(path, 'r', encoding='utf-8') as handle:
+            content = handle.read()
+        tree = ast.parse(content, filename=path)
+    except SyntaxError as e:
+        result['errors'] = f"SyntaxError: {e.msg} (line {e.lineno})\n"
+        if sink:
+            sink(result['errors'], True)
+        return result
+    except OSError as e:
+        result['errors'] = f"{e}\n"
+        if sink:
+            sink(result['errors'], True)
+        return result
+
+    result['risky'] = find_risky_operations(tree)
+    if result['risky'] and not confirm_risky(parent, result['risky']):
+        result['cancelled'] = True
+        return result
+
+    namespace = build_namespace(path)
+    out = OutputStream(sink)
+    err = OutputStream(sink, is_error=True)
+    script_dir = os.path.dirname(path)
+    added_path = script_dir not in sys.path
+    if added_path:
+        sys.path.insert(0, script_dir)
+    old_stdout, old_stderr = sys.stdout, sys.stderr
+    start = time.perf_counter()
+    try:
+        sys.stdout, sys.stderr = out, err
+        code = compile(tree, path, 'exec')
+        exec(code, namespace)  # nosec B102 - running the user's own script is the purpose of the plugin
+        result['success'] = True
+    except SystemExit as e:
+        result['success'] = e.code in (None, 0)
+    except Exception:
+        err.write(_script_traceback(path))
+    finally:
+        sys.stdout, sys.stderr = old_stdout, old_stderr
+        if added_path:
+            try:
+                sys.path.remove(script_dir)
+            except ValueError:
+                pass
+    result['seconds'] = time.perf_counter() - start
+    result['output'] = out.getvalue()
+    result['errors'] = err.getvalue()
+    return result
 
 
 class ScriptWatcher(QObject):
-    """File system watcher for monitoring changes in the scripts folder"""
-    
-    scripts_changed = pyqtSignal()
-    
-    def __init__(self, scripts_path):
-        super().__init__()
-        self.scripts_path = scripts_path
-        self.watcher = QFileSystemWatcher()
-        self.watcher.directoryChanged.connect(self.on_directory_changed)
-        self.watcher.fileChanged.connect(self.on_file_changed)
-        
-        if os.path.exists(scripts_path):
-            self.watcher.addPath(scripts_path)
-    
-    def on_directory_changed(self, path):
-        self.scripts_changed.emit()
-    
-    def on_file_changed(self, path):
-        if os.path.exists(path) and path not in self.watcher.files():
-            self.watcher.addPath(path)
-        self.scripts_changed.emit()
-    
-    def add_file_to_watch(self, file_path):
-        if os.path.exists(file_path) and file_path not in self.watcher.files():
-            self.watcher.addPath(file_path)
+    """Watches the scripts folder, its subfolders and the script files"""
+
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.watcher = QFileSystemWatcher(self)
+        self.watcher.directoryChanged.connect(self._on_change)
+        self.watcher.fileChanged.connect(self._on_change)
+
+    def watch(self, root, files):
+        self.clear()
+        targets = []
+        if os.path.isdir(root):
+            for dirpath, dirnames, _ in os.walk(root):
+                dirnames[:] = [d for d in dirnames if not d.startswith(('.', '__'))]
+                targets.append(dirpath)
+        targets.extend(f for f in files if os.path.exists(f))
+        if targets:
+            self.watcher.addPaths(targets)
+
+    def clear(self):
+        paths = self.watcher.directories() + self.watcher.files()
+        if paths:
+            self.watcher.removePaths(paths)
+
+    def _on_change(self, _path):
+        self.changed.emit()
 
 
 class ScriptBrowserDialog(QDialog):
-    """Enhanced script browser with output capture and error handling"""
-    
-    def __init__(self, scripts_info, execute_callback, parent=None, refresh_callback=None):
+    """Browser with script descriptions and a real-time output console"""
+
+    def __init__(self, manager, parent=None):
         super().__init__(parent)
-        self.scripts_info = scripts_info
-        self.execute_callback = execute_callback
-        self.refresh_callback = refresh_callback
-        self.current_script = None
-        self.executor = SafeScriptExecutor()
+        self.manager = manager
+        self.current = None
+        self._last_events = 0.0
+        self._running = False
         self.setup_ui()
-    
+        self.set_scripts(manager.scripts)
+
     def setup_ui(self):
         self.setWindowTitle(f"📋 {tr('script_browser')}")
         self.setModal(False)
-        self.resize(900, 600)
-        
-        layout = QVBoxLayout()
-        
-        header_layout = QHBoxLayout()
-        header_layout.setSpacing(8)
-        header_layout.setContentsMargins(0, 5, 0, 5)
-        
+        self.resize(950, 620)
+
+        layout = QVBoxLayout(self)
+
+        header = QHBoxLayout()
         title = QLabel(f"📚 {tr('available_scripts')}")
-        title.setFont(QFont("", 11, QtCompat.get_font_weight_bold()))
-        title.setStyleSheet("color: #2E86AB; margin: 0px; padding: 0px;")
-        
-        count_label = QLabel(f"({len(self.scripts_info)} {tr('scripts_found')})")
-        count_label.setStyleSheet("color: #666; font-style: italic; margin: 0px; padding: 0px;")
-        
-        header_layout.addWidget(title)
-        header_layout.addWidget(count_label)
-        header_layout.addStretch()
-        
-        header_widget = QWidget()
-        header_widget.setLayout(header_layout)
-        header_widget.setMaximumHeight(30)
-        
-        layout.addWidget(header_widget)
-        
-        splitter = QSplitter(QtCompat.get_horizontal())
-        
-        # Left panel - Script list
-        list_widget = QWidget()
-        list_layout = QVBoxLayout()
-        
-        list_label = QLabel(f"{tr('scripts')}:")
-        list_label.setFont(QFont("", 9, QtCompat.get_font_weight_bold()))
-        list_layout.addWidget(list_label)
-        
-        self.script_list = QListWidget()
-        self.script_list.setMaximumWidth(280)
-        
-        for filename, script_info in sorted(self.scripts_info.items()):
-            item = QListWidgetItem(f"📄 {script_info['name']}")
-            item.setData(QtCompat.get_user_role(), (filename, script_info))
-            self.script_list.addItem(item)
-        
-        self.script_list.currentItemChanged.connect(self.on_script_selected)
-        list_layout.addWidget(self.script_list)
-        list_widget.setLayout(list_layout)
-        splitter.addWidget(list_widget)
-        
-        # Right panel - Script details with tabs
-        details_widget = QWidget()
-        details_layout = QVBoxLayout()
-        
+        title.setFont(bold_font(self, 11))
+        title.setStyleSheet("color: #2E86AB;")
+        self.count_label = QLabel("")
+        self.count_label.setStyleSheet("color: gray; font-style: italic;")
+        header.addWidget(title)
+        header.addWidget(self.count_label)
+        header.addStretch()
+        layout.addLayout(header)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setMinimumWidth(220)
+        self.tree.currentItemChanged.connect(self.on_item_changed)
+        self.tree.itemDoubleClicked.connect(lambda item, _col: self.run_selected_script())
+        splitter.addWidget(self.tree)
+
+        details = QWidget()
+        details_layout = QVBoxLayout(details)
+        details_layout.setContentsMargins(6, 0, 0, 0)
+
         self.script_name = QLabel(tr('select_script'))
-        self.script_name.setFont(QFont("", 12, QtCompat.get_font_weight_bold()))
-        self.script_name.setStyleSheet("color: #2E86AB; margin-bottom: 10px;")
-        
-        self.script_filename = QLabel("")
-        self.script_filename.setStyleSheet("color: #666; font-size: 10px; margin-bottom: 5px;")
-        
+        self.script_name.setFont(bold_font(self, 12))
+        self.script_name.setStyleSheet("color: #2E86AB;")
+        self.script_meta = QLabel("")
+        self.script_meta.setStyleSheet("color: gray;")
         details_layout.addWidget(self.script_name)
-        details_layout.addWidget(self.script_filename)
-        
-        self.tab_widget = QTabWidget()
-        
-        # Description tab
+        details_layout.addWidget(self.script_meta)
+
+        self.tabs = QTabWidget()
+
         desc_tab = QWidget()
-        desc_layout = QVBoxLayout()
-        
-        desc_label = QLabel(f"{tr('description')}:")
-        desc_label.setFont(QFont("", 9, QtCompat.get_font_weight_bold()))
-        
-        self.script_description = QTextEdit()
-        self.script_description.setReadOnly(True)
-        self.script_description.setMaximumHeight(120)
-        self.script_description.setStyleSheet("""
-            QTextEdit {
-                background-color: #f8f9fa;
-                border: 1px solid #dee2e6;
-                border-radius: 4px;
-                padding: 8px;
-                font-size: 11px;
-            }
-        """)
-        
+        desc_layout = QVBoxLayout(desc_tab)
+        self.description = QTextEdit()
+        self.description.setReadOnly(True)
+        self.description.setMaximumHeight(140)
         path_label = QLabel(f"{tr('location')}:")
-        path_label.setFont(QFont("", 9, QtCompat.get_font_weight_bold()))
-        
-        self.script_path = QLabel("")
-        self.script_path.setWordWrap(True)
-        self.script_path.setStyleSheet("color: #666; font-size: 10px; font-family: monospace;")
-        
-        desc_layout.addWidget(desc_label)
-        desc_layout.addWidget(self.script_description)
+        path_label.setFont(bold_font(self))
+        self.path_label = QLabel("")
+        self.path_label.setWordWrap(True)
+        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.path_label.setStyleSheet("color: gray; font-family: monospace;")
+        desc_layout.addWidget(self.description)
         desc_layout.addWidget(path_label)
-        desc_layout.addWidget(self.script_path)
+        desc_layout.addWidget(self.path_label)
         desc_layout.addStretch()
-        
-        desc_tab.setLayout(desc_layout)
-        self.tab_widget.addTab(desc_tab, f"📝 {tr('description')}")
-        
-        # Output tab
-        output_tab = QWidget()
-        output_layout = QVBoxLayout()
-        
-        output_controls = QHBoxLayout()
-        
-        clear_output_btn = QPushButton(f"🗑️ {tr('clear_output')}")
-        clear_output_btn.clicked.connect(self.clear_output)
-        clear_output_btn.setMaximumWidth(120)
-        
-        output_controls.addWidget(QLabel(f"{tr('console_output')}:"))
-        output_controls.addStretch()
-        output_controls.addWidget(clear_output_btn)
-        
-        output_layout.addLayout(output_controls)
-        
-        self.output_text = QPlainTextEdit()
-        self.output_text.setReadOnly(True)
-        self.output_text.setStyleSheet("""
-            QPlainTextEdit {
-                background-color: #1e1e1e;
-                color: #ffffff;
-                font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
-                font-size: 10px;
-                border: 1px solid #555;
-                border-radius: 4px;
-            }
-        """)
-        self.output_text.setPlainText("Console output will appear here after script execution...")
-        
-        output_layout.addWidget(self.output_text)
-        output_tab.setLayout(output_layout)
-        self.tab_widget.addTab(output_tab, f"📺 {tr('output')}")
-        
-        details_layout.addWidget(self.tab_widget)
-        
+        self.tabs.addTab(desc_tab, f"📝 {tr('description')}")
+
+        out_tab = QWidget()
+        out_layout = QVBoxLayout(out_tab)
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel(f"{tr('console_output')}:"))
+        controls.addStretch()
+        clear_btn = QPushButton(f"🗑️ {tr('clear_output')}")
+        clear_btn.clicked.connect(self.clear_output)
+        controls.addWidget(clear_btn)
+        out_layout.addLayout(controls)
+        self.output = QPlainTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setPlaceholderText(tr('console_placeholder'))
+        self.output.setStyleSheet(
+            "QPlainTextEdit { background-color: #1e1e1e; color: #f0f0f0; "
+            "font-family: 'Consolas', 'Monaco', 'Courier New', monospace; font-size: 10pt; }")
+        out_layout.addWidget(self.output)
+        self.tabs.addTab(out_tab, f"📺 {tr('output')}")
+
+        details_layout.addWidget(self.tabs)
+
         self.run_button = QPushButton(f"▶️ {tr('execute_script')}")
         self.run_button.setEnabled(False)
         self.run_button.clicked.connect(self.run_selected_script)
-        self.run_button.setStyleSheet("""
-            QPushButton {
-                background-color: #28a745;
-                color: white;
-                border: none;
-                padding: 8px 16px;
-                border-radius: 4px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #218838;
-            }
-            QPushButton:disabled {
-                background-color: #6c757d;
-            }
-        """)
-        
+        self.run_button.setStyleSheet(
+            "QPushButton { background-color: #28a745; color: white; border: none; padding: 8px 16px; "
+            "border-radius: 4px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #218838; }"
+            "QPushButton:disabled { background-color: #6c757d; }")
         details_layout.addWidget(self.run_button)
-        
-        details_widget.setLayout(details_layout)
-        splitter.addWidget(details_widget)
-        
-        splitter.setSizes([280, 620])
-        layout.addWidget(splitter)
-        
-        # Bottom button panel
-        button_layout = QHBoxLayout()
-        
+
+        splitter.addWidget(details)
+        splitter.setSizes([280, 670])
+        layout.addWidget(splitter, 1)
+
+        buttons = QHBoxLayout()
         refresh_btn = QPushButton(f"🔄 {tr('refresh_list')}")
-        refresh_btn.clicked.connect(self.refresh_scripts)
-        
-        open_folder_btn = QPushButton(f"📁 {tr('open_folder')}")
-        open_folder_btn.clicked.connect(self.open_scripts_folder)
-        
+        refresh_btn.clicked.connect(lambda: self.manager.reload_scripts(quiet=False))
+        folder_btn = QPushButton(f"📁 {tr('open_folder')}")
+        folder_btn.clicked.connect(self.manager.open_scripts_folder)
         close_btn = QPushButton(f"❌ {tr('close')}")
         close_btn.clicked.connect(self.accept)
-        
-        button_layout.addWidget(refresh_btn)
-        button_layout.addWidget(open_folder_btn)
-        button_layout.addStretch()
-        button_layout.addWidget(close_btn)
-        
-        layout.addLayout(button_layout)
-        self.setLayout(layout)
-        
-        if self.script_list.count() > 0:
-            self.script_list.setCurrentRow(0)
-    
-    def on_script_selected(self, current, previous):
-        if current:
-            filename, script_info = current.data(QtCompat.get_user_role())
-            self.script_name.setText(script_info['name'])
-            self.script_filename.setText(f"{tr('file')}: {filename}")
-            self.script_description.setText(script_info['description'])
-            self.script_path.setText(script_info['path'])
-            self.run_button.setEnabled(True)
-            self.current_script = script_info
-        else:
-            self.script_name.setText(tr('no_script_selected'))
-            self.script_filename.setText("")
-            self.script_description.clear()
-            self.script_path.setText("")
+        buttons.addWidget(refresh_btn)
+        buttons.addWidget(folder_btn)
+        buttons.addStretch()
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+    def set_scripts(self, scripts):
+        selected = self.current['key'] if self.current else None
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        categories = {}
+        first_item = None
+        reselect = None
+        root_scripts = [s for s in scripts.values() if not s['category']]
+        grouped = sorted((s for s in scripts.values() if s['category']),
+                         key=lambda s: (s['category'].lower(), s['name'].lower()))
+        for info in grouped:
+            parent = categories.get(info['category'])
+            if parent is None:
+                parent = QTreeWidgetItem([f"📁 {info['category']}"])
+                parent.setFlags(parent.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+                self.tree.addTopLevelItem(parent)
+                categories[info['category']] = parent
+            item = self._make_item(info)
+            parent.addChild(item)
+            first_item = first_item or item
+            if info['key'] == selected:
+                reselect = item
+        for info in sorted(root_scripts, key=lambda s: s['name'].lower()):
+            item = self._make_item(info)
+            self.tree.addTopLevelItem(item)
+            first_item = first_item or item
+            if info['key'] == selected:
+                reselect = item
+        self.tree.expandAll()
+        self.tree.blockSignals(False)
+        self.count_label.setText(f"({len(scripts)} {tr('scripts_found')})")
+        target = reselect or first_item
+        if target is not None:
+            self.tree.setCurrentItem(target)
+        self.on_item_changed(self.tree.currentItem(), None)
+
+    def _make_item(self, info):
+        label = f"⚠️ {info['name']} ({tr('syntax_error')})" if info['error'] else f"📄 {info['name']}"
+        item = QTreeWidgetItem([label])
+        item.setData(0, USER_ROLE, info['key'])
+        item.setToolTip(0, info['description'])
+        return item
+
+    def on_item_changed(self, current, _previous):
+        key = current.data(0, USER_ROLE) if current is not None else None
+        info = self.manager.scripts.get(key) if key else None
+        self.current = info
+        if not info:
+            self.script_name.setText(tr('select_script'))
+            self.script_meta.setText("")
+            self.description.clear()
+            self.path_label.setText("")
             self.run_button.setEnabled(False)
-            self.current_script = None
-    
-    def run_selected_script(self):
-        if not self.current_script:
             return
-        
-        self.tab_widget.setCurrentIndex(1)
-        self.clear_output()
-        
-        self.append_output(f"🚀 Executing: {self.current_script['name']}")
-        self.append_output(f"📁 Path: {self.current_script['path']}")
-        self.append_output("=" * 60)
-        
-        try:
-            success, output, errors, warnings = self.execute_callback(
-                self.current_script['path'], 
-                capture_output=True
-            )
-            
-            if output:
-                self.append_output("📤 Script Output:")
-                self.append_output(output)
-                self.append_output("-" * 40)
-            
-            if errors:
-                self.append_output("❌ Script Errors:")
-                self.append_output(errors, is_error=True)
-                self.append_output("-" * 40)
-            
-            if warnings:
-                self.append_output("⚠️ Validation Warnings:")
-                for warning in warnings:
-                    self.append_output(warning, is_warning=True)
-                self.append_output("-" * 40)
-            
-            if success:
-                if warnings:
-                    self.append_output("✅ Script executed successfully with warnings!")
-                    iface.messageBar().pushMessage(
-                        tr('script_manager'), 
-                        f"⚠️ {tr('script_executed_warnings')}: '{self.current_script['name']}'",
-                        level=1, duration=3
-                    )
-                else:
-                    self.append_output("✅ Script executed successfully!")
-                    iface.messageBar().pushMessage(
-                        tr('script_manager'), 
-                        f"✅ {tr('script_executed').replace('!', '')} '{self.current_script['name']}'!",
-                        level=3, duration=3
-                    )
-            else:
-                self.append_output("❌ Script execution failed!")
-                
-        except Exception as e:
-            self.append_output(f"💥 Critical Error: {str(e)}", is_error=True)
-            QMessageBox.critical(
-                self, tr('error'), f"{tr('error_executing')}:\n\n{str(e)}"
-            )
-    
-    def append_output(self, text, is_error=False, is_warning=False):
-        cursor = self.output_text.textCursor()
-        cursor.movePosition(QTextCursor.End)
-        
-        from datetime import datetime
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        
-        if is_error:
-            formatted_text = f"[{timestamp}] ❌ {text}"
-        elif is_warning:
-            formatted_text = f"[{timestamp}] ⚠️  {text}"
+        self.script_name.setText(info['name'])
+        meta = f"{tr('file')}: {os.path.basename(info['path'])}"
+        if info['category']:
+            meta += f"   |   {tr('category')}: {info['category']}"
+        self.script_meta.setText(meta)
+        if info['error']:
+            self.description.setPlainText(f"{tr('syntax_error_desc')}\n{info['error']}")
         else:
-            formatted_text = f"[{timestamp}] {text}"
-        
-        cursor.insertText(formatted_text + "\n")
-        self.output_text.setTextCursor(cursor)
-        
-        scrollbar = self.output_text.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
-        
-        QApplication.processEvents()
-    
+            self.description.setPlainText(info['description'])
+        self.path_label.setText(info['path'])
+        self.run_button.setEnabled(not info['error'] and not self._running)
+
+    def run_selected_script(self):
+        info = self.current
+        if not info or info['error'] or self._running:
+            return
+        self._running = True
+        self.run_button.setEnabled(False)
+        self.run_button.setText(f"⏳ {tr('running')}")
+        self.tabs.setCurrentIndex(1)
+        self.output.clear()
+        self.write_line(f"🚀 {tr('executing', name=info['name'])}")
+        self.write_line(f"📁 {tr('path', path=info['path'])}")
+        self.write_line("=" * 60)
+        try:
+            result = self.manager.execute(info, parent=self, sink=self.write_stream)
+        finally:
+            self._running = False
+            self.run_button.setText(f"▶️ {tr('execute_script')}")
+            self.run_button.setEnabled(bool(self.current and not self.current['error']))
+        if result['cancelled']:
+            self.write_line(f"⏹️ {tr('execution_cancelled')}")
+            return
+        if not self.output.toPlainText().endswith('\n'):
+            self.write_stream('\n', False)
+        self.write_line("=" * 60)
+        if result['risky']:
+            self.write_line(f"⚠️ {tr('risky_accepted')}")
+            for line, name in result['risky']:
+                self.write_line(f"   {tr('risk_line', line=line, name=name)}")
+        if result['success']:
+            self.write_line(f"✅ {tr('execution_ok', seconds=result['seconds'])}")
+        else:
+            self.write_line(f"❌ {tr('execution_failed', seconds=result['seconds'])}")
+
+    def write_line(self, text):
+        self.write_stream(text + '\n', False)
+
+    def write_stream(self, text, _is_error):
+        cursor = self.output.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text)
+        self.output.setTextCursor(cursor)
+        self.output.ensureCursorVisible()
+        now = time.monotonic()
+        if now - self._last_events > 0.05:
+            self._last_events = now
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+
     def clear_output(self):
-        self.output_text.clear()
-        self.append_output("Console ready for script execution...")
-    
-    def refresh_scripts(self):
-        """Recarrega a lista de scripts sem fechar o diálogo."""
-        if self.refresh_callback:
-            updated_scripts = self.refresh_callback()
-            self.scripts_info = updated_scripts
-
-        self.script_list.clear()
-        for filename, script_info in sorted(self.scripts_info.items()):
-            item = QListWidgetItem(f"📄 {script_info['name']}")
-            item.setData(QtCompat.get_user_role(), (filename, script_info))
-            self.script_list.addItem(item)
-
-        if self.script_list.count() > 0:
-            self.script_list.setCurrentRow(0)
-        else:
-            self.on_script_selected(None, None)
-    
-    def open_scripts_folder(self):
-        import subprocess
-        import platform
-        
-        try:
-            scripts_dir = os.path.dirname(self.current_script['path']) if self.current_script else ""
-            if scripts_dir and os.path.exists(scripts_dir):
-                if platform.system() == "Windows":
-                    os.startfile(scripts_dir)
-                elif platform.system() == "Darwin":
-                    subprocess.run(["open", scripts_dir])
-                else:
-                    subprocess.run(["xdg-open", scripts_dir])
-        except Exception as e:
-            QMessageBox.information(self, tr('open_scripts_folder'), f"{tr('error_opening_folder')}: {str(e)}")
+        self.output.clear()
 
 
-def show_status_message(message, timeout=3000, is_warning=False):
-    """Display a temporary message in the QGIS status bar"""
-    try:
-        status_bar = iface.mainWindow().statusBar()
-        
-        if is_warning:
-            status_bar.setStyleSheet("QStatusBar { background-color: #FFF3CD; color: #856404; }")
-        else:
-            status_bar.setStyleSheet("QStatusBar { background-color: #D4EDDA; color: #155724; }")
-        
-        status_bar.showMessage(message, timeout)
-        
-        def restore_style():
-            status_bar.setStyleSheet("")
-        
-        QTimer.singleShot(timeout, restore_style)
-        
-    except Exception:
-        iface.messageBar().pushMessage(
-            tr('script_manager'), message, 
-            level=1 if is_warning else 0,
-            duration=timeout // 1000
-        )
+class ScriptsFolderDialog(QDialog):
+    """Lets the user choose where the scripts are stored"""
+
+    def __init__(self, manager, parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self.setWindowTitle(tr('folder_dialog_title'))
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(tr('folder_current')))
+        self.path_edit = QLineEdit(manager.scripts_dir)
+        self.path_edit.setReadOnly(True)
+        layout.addWidget(self.path_edit)
+        hint = QLabel(tr('folder_hint'))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray;")
+        layout.addWidget(hint)
+        buttons = QHBoxLayout()
+        change_btn = QPushButton(tr('folder_change'))
+        change_btn.clicked.connect(self.choose_folder)
+        default_btn = QPushButton(tr('folder_default'))
+        default_btn.clicked.connect(self.restore_default)
+        close_btn = QPushButton(tr('close'))
+        close_btn.clicked.connect(self.accept)
+        buttons.addWidget(change_btn)
+        buttons.addWidget(default_btn)
+        buttons.addStretch()
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+    def choose_folder(self):
+        path = QFileDialog.getExistingDirectory(self, tr('folder_choose'), self.manager.scripts_dir)
+        if not path:
+            return
+        if not os.access(path, os.W_OK):
+            QMessageBox.warning(self, tr('folder_dialog_title'), tr('folder_not_writable', path=path))
+            return
+        self.manager.set_scripts_dir(path)
+        self.path_edit.setText(self.manager.scripts_dir)
+
+    def restore_default(self):
+        self.manager.set_scripts_dir(None)
+        self.path_edit.setText(self.manager.scripts_dir)
 
 
 class ScriptManager:
     """Script Manager plugin class for QGIS"""
-    
+
     def __init__(self, iface):
         self.iface = iface
-        self.plugin_dir = os.path.dirname(__file__)
-        self.scripts_dir = os.path.join(self.plugin_dir, 'scripts')
-        
-        if not os.path.exists(self.scripts_dir):
-            os.makedirs(self.scripts_dir)
-            self.create_example_script()
-        
         self.menu = None
-        self.actions = []
+        self.quick_menu = None
         self.scripts = {}
+        self.scripts_dir = ''
         self.browser_dialog = None
-        self.executor = SafeScriptExecutor()
-        
-        self.watcher = ScriptWatcher(self.scripts_dir)
-        self.watcher.scripts_changed.connect(self.reload_scripts)
-        
-        self.reload_timer = QTimer()
-        self.reload_timer.setSingleShot(True)
-        self.reload_timer.timeout.connect(self.update_menu)
-        
-        QgsMessageLog.logMessage(f"Script Manager initialized with Qt{QT_VERSION}", 
-                                "Script Manager", Qgis.Info)
-        
+        self.watcher = None
+        self.reload_timer = None
+
+    @staticmethod
+    def default_scripts_dir():
+        return os.path.join(QgsApplication.qgisSettingsDirPath(), 'script_manager', 'scripts')
+
     def initGui(self):
         try:
+            self.scripts_dir = self._configured_scripts_dir()
+            self._prepare_scripts_dir()
+
+            self.watcher = ScriptWatcher()
+            self.watcher.changed.connect(self.schedule_reload)
+            self.reload_timer = QTimer()
+            self.reload_timer.setSingleShot(True)
+            self.reload_timer.timeout.connect(lambda: self.reload_scripts(quiet=True))
+
             self.menu = QMenu(f"📋 {tr('script_manager')}", self.iface.mainWindow().menuBar())
-            menubar = self.iface.mainWindow().menuBar()
-            menubar.addMenu(self.menu)
-            
-            self.load_scripts()
-            self.create_menu()
-            
+            self.menu.setToolTipsVisible(True)
+            self._insert_menu()
+            self.reload_scripts(quiet=True)
+            log(f"Script Manager {plugin_version()} initialized (Qt{QT_VERSION}), scripts folder: {self.scripts_dir}")
         except Exception as e:
-            QgsMessageLog.logMessage(f"Error initializing GUI: {str(e)}", 
-                                   "Script Manager", Qgis.Critical)
-            QMessageBox.critical(None, "Script Manager Error", 
-                               f"Failed to initialize plugin GUI:\n{str(e)}")
-    
+            log(f"Error initializing GUI: {e}\n{traceback.format_exc()}", LEVEL_CRITICAL)
+            QMessageBox.critical(None, tr('script_manager'), f"{tr('error')}:\n{e}")
+
     def unload(self):
         try:
+            if self.reload_timer:
+                self.reload_timer.stop()
+                self.reload_timer.deleteLater()
+                self.reload_timer = None
+            if self.watcher:
+                self.watcher.changed.disconnect(self.schedule_reload)
+                self.watcher.clear()
+                self.watcher.deleteLater()
+                self.watcher = None
             if self.browser_dialog:
                 self.browser_dialog.close()
+                self.browser_dialog.deleteLater()
+                self.browser_dialog = None
             if self.menu:
-                self.menu.clear()
                 self.iface.mainWindow().menuBar().removeAction(self.menu.menuAction())
-            self.actions.clear()
-            QgsMessageLog.logMessage("Script Manager unloaded successfully", 
-                                   "Script Manager", Qgis.Info)
+                self.menu.deleteLater()
+                self.menu = None
         except Exception as e:
-            QgsMessageLog.logMessage(f"Error during unload: {str(e)}", 
-                                   "Script Manager", Qgis.Warning)
-    
-    def create_example_script(self):
-        lang = _translator.current_language
-        
-        qt_import_template = '''# -*- coding: utf-8 -*-
-"""
-Qt Compatibility Example for Script Manager
-Demonstrates safe script writing with output capture
-"""
+            log(f"Error during unload: {e}", LEVEL_WARNING)
 
-try:
-    from qgis.PyQt.QtWidgets import QMessageBox
-    from qgis.PyQt.QtCore import Qt
-    QT_VERSION = 6
-    print(f"Using Qt6 via QGIS PyQt")
-except ImportError:
-    try:
-        from PyQt6.QtWidgets import QMessageBox
-        from PyQt6.QtCore import Qt
-        QT_VERSION = 6
-        print(f"Using Qt6 directly")
-    except ImportError:
-        from PyQt5.QtWidgets import QMessageBox
-        from PyQt5.QtCore import Qt
-        QT_VERSION = 5
-        print(f"Using Qt5")
+    def _configured_scripts_dir(self):
+        configured = QgsSettings().value(SETTINGS_KEY, '', type=str) or ''
+        if configured and os.path.isdir(configured):
+            return configured
+        if configured:
+            message = tr('folder_missing', path=configured)
+            log(message, LEVEL_WARNING)
+            self.iface.messageBar().pushMessage(tr('script_manager'), message, LEVEL_WARNING, 8)
+        return self.default_scripts_dir()
 
-print(f"Qt Version: {QT_VERSION}")
-'''
-        
-        if lang == 'pt_BR':
-            example_script = qt_import_template + '''
-"""
-Script Exemplo PyQGIS
-Descrição: Script exemplo que demonstra uso de print e informações das camadas
-"""
+    def _prepare_scripts_dir(self):
+        os.makedirs(self.scripts_dir, exist_ok=True)
+        migrated = self._migrate_legacy_scripts()
+        if migrated:
+            message = tr('migrated', count=migrated, path=self.scripts_dir)
+            log(message, LEVEL_INFO)
+            self.iface.messageBar().pushMessage(tr('script_manager'), message, LEVEL_INFO, 10)
+        if not discover_scripts(self.scripts_dir):
+            self._copy_examples()
 
-from qgis.core import QgsProject
-from qgis.utils import iface
+    def _migrate_legacy_scripts(self):
+        legacy = os.path.join(PLUGIN_DIR, 'scripts')
+        if not os.path.isdir(legacy) or os.path.abspath(legacy) == os.path.abspath(self.scripts_dir):
+            return 0
+        copied = 0
+        for dirpath, _, filenames in os.walk(legacy):
+            for filename in filenames:
+                if not filename.endswith('.py'):
+                    continue
+                source = os.path.join(dirpath, filename)
+                target = os.path.join(self.scripts_dir, os.path.relpath(source, legacy))
+                if os.path.exists(target):
+                    continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copy2(source, target)
+                copied += 1
+        return copied
 
-def main():
-    """Função principal do script"""
-    print("🚀 Iniciando script exemplo...")
-    
-    project = QgsProject.instance()
-    layers = project.mapLayers()
-    layer_count = len(layers)
-    
-    print(f"📊 Analisando projeto: {project.baseName()}")
-    print(f"📁 Número de camadas encontradas: {layer_count}")
-    
-    if layer_count == 0:
-        message = "❌ Nenhuma camada carregada no projeto."
-        print(message)
-    else:
-        print("📋 Lista de camadas:")
-        layer_names = []
-        for i, (layer_id, layer) in enumerate(layers.items(), 1):
-            layer_name = layer.name()
-            layer_type = "Vetor" if hasattr(layer, 'geometryType') else "Raster"
-            print(f"  {i}. {layer_name} ({layer_type})")
-            layer_names.append(f"{layer_name} ({layer_type})")
-        
-        message = f"✅ Camadas no projeto ({layer_count}):\\n" + "\\n".join(layer_names)
-        print(f"📤 Exibindo resultado para o usuário...")
-    
-    QMessageBox.information(None, "Informações das Camadas", message)
-    print("✅ Script executado com sucesso!")
-
-if __name__ == "__main__":
-    main()
-'''
-        else:
-            example_script = qt_import_template + '''
-"""
-PyQGIS Example Script
-Description: Example script demonstrating print usage and layer information
-"""
-
-from qgis.core import QgsProject
-from qgis.utils import iface
-
-def main():
-    """Main script function"""
-    print("🚀 Starting example script...")
-    
-    project = QgsProject.instance()
-    layers = project.mapLayers()
-    layer_count = len(layers)
-    
-    print(f"📊 Analyzing project: {project.baseName()}")
-    print(f"📁 Number of layers found: {layer_count}")
-    
-    if layer_count == 0:
-        message = "❌ No layers loaded in the project."
-        print(message)
-    else:
-        print("📋 Layer list:")
-        layer_names = []
-        for i, (layer_id, layer) in enumerate(layers.items(), 1):
-            layer_name = layer.name()
-            layer_type = "Vector" if hasattr(layer, 'geometryType') else "Raster"
-            print(f"  {i}. {layer_name} ({layer_type})")
-            layer_names.append(f"{layer_name} ({layer_type})")
-        
-        message = f"✅ Layers in project ({layer_count}):\\n" + "\\n".join(layer_names)
-        print(f"📤 Displaying result to user...")
-    
-    QMessageBox.information(None, "Layer Information", message)
-    print("✅ Script executed successfully!")
-
-if __name__ == "__main__":
-    main()
-'''
-        
-        example_path = os.path.join(self.scripts_dir, 'layers_example.py')
-        with open(example_path, 'w', encoding='utf-8') as f:
-            f.write(example_script)
-    
-    def load_scripts(self):
-        self.scripts.clear()
-        
-        if not os.path.exists(self.scripts_dir):
+    def _copy_examples(self):
+        examples = os.path.join(PLUGIN_DIR, 'examples')
+        if not os.path.isdir(examples):
             return
-        
-        loaded_count = 0
-        error_count = 0
-        
-        for filename in os.listdir(self.scripts_dir):
-            if filename.endswith('.py') and not filename.startswith('__'):
-                script_path = os.path.join(self.scripts_dir, filename)
-                try:
-                    script_info = self.get_script_info(script_path)
-                    if script_info:
-                        self.scripts[filename] = script_info
-                        self.watcher.add_file_to_watch(script_path)
-                        loaded_count += 1
-                    else:
-                        error_count += 1
-                except Exception as e:
-                    error_count += 1
-                    QgsMessageLog.logMessage(f"Error loading script {filename}: {str(e)}", 
-                                           "Script Manager", Qgis.Warning)
-        
-        QgsMessageLog.logMessage(f"Loaded {loaded_count} scripts, {error_count} errors", 
-                               "Script Manager", Qgis.Info)
-    
-    def get_script_info(self, script_path):
+        for filename in os.listdir(examples):
+            source = os.path.join(examples, filename)
+            target = os.path.join(self.scripts_dir, filename)
+            if filename.endswith('.py') and not os.path.exists(target):
+                shutil.copy2(source, target)
+
+    def _insert_menu(self):
+        menubar = self.iface.mainWindow().menuBar()
+        before = None
         try:
-            with open(script_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-            
-            try:
-                compile(content, script_path, 'exec')
-            except SyntaxError as e:
-                QgsMessageLog.logMessage(f"Syntax error in {script_path}: {str(e)}", 
-                                       "Script Manager", Qgis.Warning)
-                return None
-            
-            description = "PyQGIS Script"
-            
-            import re
-            
-            patterns = [
-                r'"""[\s\S]*?Description:\s*([^\n]+)',
-                r"'''[\s\S]*?Description:\s*([^\n]+)",
-                r'Description:\s*(.+)',
-                r'"""[\s\S]*?Descrição:\s*([^\n]+)',
-                r"'''[\s\S]*?Descrição:\s*([^\n]+)",
-                r'Descrição:\s*(.+)',
-                r'"""[\s\S]*?Descripción:\s*([^\n]+)',
-                r"'''[\s\S]*?Descripción:\s*([^\n]+)",
-                r'Descripción:\s*(.+)',
-            ]
-            
-            for pattern in patterns:
-                match = re.search(pattern, content, re.IGNORECASE)
-                if match:
-                    description = match.group(1).strip()
-                    break
-            
-            description = description.replace('"', '').replace("'", "").strip()
-            if not description:
-                description = "PyQGIS Script"
-            
-            script_name = os.path.splitext(os.path.basename(script_path))[0]
-            display_name = script_name.replace('_', ' ').title()
-            
-            return {
-                'name': display_name,
-                'path': script_path,
-                'description': description,
-                'content': content
-            }
-        
-        except Exception as e:
-            QgsMessageLog.logMessage(f"Error reading script {script_path}: {str(e)}", 
-                                   "Script Manager", Qgis.Warning)
-            return None
-    
-    def create_menu(self):
+            help_menu = self.iface.helpMenu()
+            before = help_menu.menuAction() if help_menu else None
+        except Exception:
+            before = None
+        if before is not None:
+            menubar.insertMenu(before, self.menu)
+        else:
+            menubar.addMenu(self.menu)
+
+    def _action(self, text, slot, tooltip=None, parent_menu=None):
+        action = QAction(text, self.iface.mainWindow())
+        if tooltip:
+            action.setToolTip(tooltip)
+            action.setStatusTip(tooltip)
+        action.triggered.connect(slot)
+        (parent_menu or self.menu).addAction(action)
+        return action
+
+    def build_menu(self):
         if not self.menu:
             return
-        
-        try:
-            self.menu.clear()
-            self.actions.clear()
-            
-            browser_action = QAction(f"🔍 {tr('script_browser')}", self.iface.mainWindow())
-            browser_action.setToolTip(tr('tooltip_browser'))
-            browser_action.triggered.connect(self.open_script_browser)
-            self.menu.addAction(browser_action)
-            self.actions.append(browser_action)
-            
-            self.menu.addSeparator()
-            
-            if not self.scripts:
-                no_scripts_action = QAction(f"❌ {tr('no_scripts_found')}", self.iface.mainWindow())
-                no_scripts_action.setEnabled(False)
-                self.menu.addAction(no_scripts_action)
-                self.actions.append(no_scripts_action)
-            else:
-                quick_menu = self.menu.addMenu(f"⚡ {tr('quick_access')} ({len(self.scripts)} scripts)")
-                
-                for filename, script_info in sorted(self.scripts.items()):
-                    action = QAction(script_info['name'], self.iface.mainWindow())
-                    
-                    action.hovered.connect(
-                        lambda desc=script_info['description'], name=script_info['name']: 
-                        show_status_message(f"💡 {name}: {desc}", 5000)
-                    )
-                    
-                    action.triggered.connect(
-                        lambda checked, path=script_info['path']: 
-                        self.execute_script(path, capture_output=False)
-                    )
-                    
-                    quick_menu.addAction(action)
-                    self.actions.append(action)
-                
-                quick_menu.aboutToHide.connect(lambda: show_status_message("", 1))
-            
-            self.menu.addSeparator()
-            
-            reload_action = QAction(f"🔄 {tr('reload_scripts')}", self.iface.mainWindow())
-            reload_action.setToolTip(tr('tooltip_reload'))
-            reload_action.triggered.connect(self.reload_scripts)
-            self.menu.addAction(reload_action)
-            self.actions.append(reload_action)
-            
-            open_folder_action = QAction(f"📁 {tr('open_scripts_folder')}", self.iface.mainWindow())
-            open_folder_action.setToolTip(tr('tooltip_folder'))
-            open_folder_action.triggered.connect(self.open_scripts_folder)
-            self.menu.addAction(open_folder_action)
-            self.actions.append(open_folder_action)
-            
-            info_action = QAction(f"ℹ️ {tr('about')}", self.iface.mainWindow())
-            info_action.setToolTip(tr('tooltip_about'))
-            info_action.triggered.connect(self.show_info)
-            self.menu.addAction(info_action)
-            self.actions.append(info_action)
-            
-        except Exception as e:
-            QgsMessageLog.logMessage(f"Error creating menu: {str(e)}", 
-                                   "Script Manager", Qgis.Critical)
-    
-    def open_script_browser(self):
-        try:
-            if not self.scripts:
-                show_status_message(f"⚠️ {tr('no_scripts_warning')}", 3000, True)
-                return
-            
-            if self.browser_dialog:
-                self.browser_dialog.close()
-            
-            self.browser_dialog = ScriptBrowserDialog(
-                self.scripts, self.execute_script, self.iface.mainWindow(),
-                refresh_callback=self.reload_and_return_scripts
-            )
-            self.browser_dialog.show()
-            
-            show_status_message(f"📚 {tr('browser_opened')} {len(self.scripts)} scripts", 2000)
-            
-        except Exception as e:
-            QgsMessageLog.logMessage(f"Error opening script browser: {str(e)}", 
-                                   "Script Manager", Qgis.Critical)
-            QMessageBox.critical(None, "Error", f"Failed to open script browser:\n{str(e)}")
-    
-    def execute_script(self, script_path, capture_output=False):
-        success = False
-        captured_output = ""
-        captured_errors = ""
-        validation_warnings = []
-        
-        try:
-            with open(script_path, 'r', encoding='utf-8') as f:
-                script_content = f.read()
-            
-            validation_warnings = self.executor.validate_script_imports(script_content)
-            
-            if validation_warnings and not capture_output:
-                warning_text = "\n".join(validation_warnings)
-                reply = QMessageBox.question(
-                    None, tr('validation_warnings'),
-                    f"{tr('validation_warnings')}:\n\n{warning_text}\n\nContinue execution?",
-                    QMessageBox.Yes | QMessageBox.No
-                )
-                if reply == QMessageBox.No:
-                    return False, "", "", validation_warnings
-            
-            script_globals = self.executor.prepare_safe_namespace(script_path)
-            
-            original_path = sys.path.copy()
-            
-            try:
-                script_dir = os.path.dirname(script_path)
-                if script_dir not in sys.path:
-                    sys.path.insert(0, script_dir)
-                
-                if capture_output:
-                    with self.executor.capture_output():
-                        exec(script_content, script_globals)  # nosec B102
-                    captured_output, captured_errors = self.executor.get_captured_output()
-                else:
-                    exec(script_content, script_globals)  # nosec B102
-                
-                success = True
-                
-                script_name = os.path.basename(script_path)
-                if not capture_output:
-                    show_status_message(f"✅ {tr('script_executed').replace('!', '')} '{script_name}'!", 3000)
-                    
-                QgsMessageLog.logMessage(f"✅ Script executed successfully: {script_name}", 
-                                       "Script Manager", Qgis.Success)
-                
-                if captured_output.strip():
-                    QgsMessageLog.logMessage(f"📤 {tr('output_captured')}:\n{captured_output}", 
-                                           "Script Manager", Qgis.Info)
-            
-            finally:
-                sys.path = original_path
-        
-        except Exception as e:
-            script_name = os.path.basename(script_path)
-            error_msg = f"❌ {tr('error_executing')} {script_name}: {str(e)}"
-            detailed_error = f"{error_msg}\n\nDetails:\n{traceback.format_exc()}"
-            
-            captured_errors = detailed_error
-            
-            if not capture_output:
-                show_status_message(f"❌ {tr('error')} '{script_name}'", 5000, True)
-                QMessageBox.critical(None, tr('script_error'), 
-                                   f"{tr('error_executing')} '{script_name}':\n\n{str(e)}\n\n{tr('check_log')}")
-            
-            QgsMessageLog.logMessage(detailed_error, "Script Manager", Qgis.Critical)
-        
-        if capture_output:
-            return success, captured_output, captured_errors, validation_warnings
-        else:
-            return success
-    
-    def reload_and_return_scripts(self):
-        """Recarrega scripts do disco e retorna o dicionário atualizado."""
-        self.load_scripts()
-        self.create_menu()
-        return self.scripts
+        self.menu.clear()
+        self._action(f"🔍 {tr('script_browser')}", self.open_script_browser, tr('tooltip_browser'))
+        self.menu.addSeparator()
 
-    def reload_scripts(self):
-        self.reload_timer.start(500)
-    
-    def update_menu(self):
+        if not self.scripts:
+            empty = QAction(f"❌ {tr('no_scripts_found')}", self.iface.mainWindow())
+            empty.setEnabled(False)
+            self.menu.addAction(empty)
+        else:
+            quick = self.menu.addMenu(f"⚡ {tr('quick_access')} ({len(self.scripts)})")
+            quick.setToolTipsVisible(True)
+            submenus = {}
+            grouped = sorted((s for s in self.scripts.values() if s['category']),
+                             key=lambda s: (s['category'].lower(), s['name'].lower()))
+            for info in grouped:
+                submenu = submenus.get(info['category'])
+                if submenu is None:
+                    submenu = quick.addMenu(f"📁 {info['category']}")
+                    submenu.setToolTipsVisible(True)
+                    submenus[info['category']] = submenu
+                self._quick_action(info, submenu)
+            root = sorted((s for s in self.scripts.values() if not s['category']), key=lambda s: s['name'].lower())
+            if submenus and root:
+                quick.addSeparator()
+            for info in root:
+                self._quick_action(info, quick)
+
+        self.menu.addSeparator()
+        self._action(f"🔄 {tr('reload_scripts')}", lambda: self.reload_scripts(quiet=False), tr('tooltip_reload'))
+        self._action(f"📁 {tr('open_scripts_folder')}", self.open_scripts_folder, tr('tooltip_folder'))
+        self._action(f"⚙️ {tr('scripts_folder_settings')}", self.open_folder_settings, tr('tooltip_folder_settings'))
+        self._action(f"ℹ️ {tr('about')}", self.show_info, tr('tooltip_about'))
+
+    def _quick_action(self, info, menu):
+        if info['error']:
+            action = QAction(f"{info['name']} ({tr('syntax_error')})", self.iface.mainWindow())
+            action.setEnabled(False)
+            menu.addAction(action)
+            return
+        self._action(info['name'], lambda _checked=False, key=info['key']: self.run_from_menu(key),
+                     info['description'], menu)
+
+    def schedule_reload(self):
+        if self.reload_timer:
+            self.reload_timer.start(500)
+
+    def reload_scripts(self, quiet=False):
         try:
-            self.load_scripts()
-            self.create_menu()
-            show_status_message(f"🔄 {tr('scripts_reloaded')} ({len(self.scripts)} scripts)", 2000)
-            QgsMessageLog.logMessage("🔄 Scripts reloaded successfully", "Script Manager", Qgis.Info)
+            self.scripts = discover_scripts(self.scripts_dir)
+            if self.watcher:
+                self.watcher.watch(self.scripts_dir, [s['path'] for s in self.scripts.values()])
+            self.build_menu()
+            if self.browser_dialog:
+                self.browser_dialog.set_scripts(self.scripts)
+            log(f"Loaded {len(self.scripts)} script(s) from {self.scripts_dir}")
+            if not quiet:
+                self.iface.statusBarIface().showMessage(tr('scripts_reloaded', count=len(self.scripts)), 3000)
         except Exception as e:
-            QgsMessageLog.logMessage(f"Error updating menu: {str(e)}", 
-                                   "Script Manager", Qgis.Critical)
-    
+            log(f"Error reloading scripts: {e}\n{traceback.format_exc()}", LEVEL_CRITICAL)
+
+    def set_scripts_dir(self, path):
+        settings = QgsSettings()
+        if path:
+            settings.setValue(SETTINGS_KEY, path)
+            self.scripts_dir = path
+        else:
+            settings.remove(SETTINGS_KEY)
+            self.scripts_dir = self.default_scripts_dir()
+            os.makedirs(self.scripts_dir, exist_ok=True)
+            if not discover_scripts(self.scripts_dir):
+                self._copy_examples()
+        self.reload_scripts(quiet=True)
+        message = tr('folder_updated', path=self.scripts_dir)
+        log(message)
+        self.iface.messageBar().pushMessage(tr('script_manager'), message, LEVEL_INFO, 5)
+
+    def open_script_browser(self):
+        if not self.scripts:
+            self.iface.messageBar().pushMessage(tr('script_manager'), tr('no_scripts_warning'), LEVEL_WARNING, 4)
+        if self.browser_dialog is None:
+            self.browser_dialog = ScriptBrowserDialog(self, self.iface.mainWindow())
+        else:
+            self.browser_dialog.set_scripts(self.scripts)
+        self.browser_dialog.show()
+        self.browser_dialog.raise_()
+        self.browser_dialog.activateWindow()
+
+    def open_folder_settings(self):
+        dialog = ScriptsFolderDialog(self, self.iface.mainWindow())
+        dialog.exec()
+
+    def execute(self, info, parent=None, sink=None):
+        result = run_script(info, parent=parent or self.iface.mainWindow(), sink=sink)
+        name = info['name']
+        if result['cancelled']:
+            log(tr('script_cancelled', name=name), LEVEL_INFO)
+            return result
+        if result['output'].strip():
+            log(f"{tr('output_captured', name=name)}:\n{result['output']}", LEVEL_INFO)
+        if result['success']:
+            log(tr('script_executed', name=name), LEVEL_SUCCESS)
+            self.iface.messageBar().pushMessage(tr('script_manager'), tr('script_executed', name=name),
+                                                LEVEL_SUCCESS, 3)
+        else:
+            log(f"{tr('script_failed', name=name)}\n{result['errors']}", LEVEL_CRITICAL)
+            self.iface.messageBar().pushMessage(tr('script_manager'), tr('script_failed', name=name),
+                                                LEVEL_CRITICAL, 6)
+        return result
+
+    def run_from_menu(self, key):
+        info = self.scripts.get(key)
+        if not info:
+            return
+        result = self.execute(info)
+        if not result['success'] and not result['cancelled']:
+            details = result['errors'].strip().splitlines()
+            summary = details[-1] if details else ''
+            QMessageBox.critical(self.iface.mainWindow(), tr('script_error'),
+                                 f"{tr('script_failed', name=info['name'])}\n\n{summary}\n\n{tr('check_log')}")
+
     def open_scripts_folder(self):
-        import subprocess
-        import platform
-        
-        try:
-            if platform.system() == "Windows":
-                os.startfile(self.scripts_dir)
-            elif platform.system() == "Darwin":
-                subprocess.run(["open", self.scripts_dir])
-            else:
-                subprocess.run(["xdg-open", self.scripts_dir])
-                
-        except Exception as e:
-            QMessageBox.information(
-                None, tr('open_scripts_folder'), 
-                f"{tr('scripts_location')}:\n{self.scripts_dir}\n\n{tr('error_opening_folder')}: {str(e)}"
-            )
-    
+        os.makedirs(self.scripts_dir, exist_ok=True)
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(self.scripts_dir)):
+            QMessageBox.information(self.iface.mainWindow(), tr('open_scripts_folder'),
+                                    f"{tr('error_opening_folder')}:\n{self.scripts_dir}")
+
     def show_info(self):
-        lang = _translator.current_language
-        
+        version = plugin_version()
+        description_label = 'Descrição' if _LANGUAGE == 'pt_BR' else 'Description'
+        features = ''.join(f"<li>{tr(k)}</li>" for k in (
+            'feature_browser', 'feature_quick', 'feature_monitor', 'feature_check', 'feature_errors',
+            'feature_folder'))
+        steps = ''.join(f"<li>{tr(f'getting_started_{i}')}</li>" for i in range(1, 5))
         info_text = f"""
-<h3>📋 {tr('about_title')}</h3>
+<h3>📋 {tr('script_manager')} {version}</h3>
 <p><b>{tr('about_subtitle')}</b></p>
 <p>{tr('about_description')}</p>
-
-<p><b>🎯 {tr('key_features')}:</b></p>
-<ul>
-<li><b>📚 {tr('script_browser')}:</b> {tr('feature_browser')}</li>
-<li><b>⚡ {tr('quick_access')}:</b> {tr('feature_quick')}</li>
-<li><b>🔄 Auto-monitoring:</b> {tr('feature_monitor')}</li>
-<li><b>🔧 Easy Management:</b> {tr('feature_management')}</li>
-<li><b>🖥️ Output Capture:</b> {tr('feature_output_capture')}</li>
-<li><b>🛡️ Safe Execution:</b> {tr('feature_crash_prevention')}</li>
-<li><b>⚠️ Script Validation:</b> {tr('feature_script_validation')}</li>
-</ul>
-
-<p><b>📁 {tr('scripts_location')}:</b><br>
-<code>{self.scripts_dir}</code></p>
-<p><b>📊 {tr('currently_loaded')}:</b> {len(self.scripts)} script(s)</p>
-
-<p><b>🚀 {tr('getting_started')}:</b></p>
-<ul>
-<li>{tr('getting_started_1')}</li>
-<li>{tr('getting_started_2')}</li>
-<li>{tr('getting_started_3')}</li>
-<li>{tr('getting_started_4')}</li>
-<li>{tr('getting_started_5')}</li>
-</ul>
-
-<p><b>📝 {tr('script_format')}:</b></p>
+<p><b>{tr('key_features')}:</b></p>
+<ul>{features}</ul>
+<p><i>{tr('note_trust')}</i></p>
+<p><b>{tr('scripts_location')}:</b><br><code>{self.scripts_dir}</code></p>
+<p><b>{tr('currently_loaded')}:</b> {len(self.scripts)}</p>
+<p><b>{tr('getting_started')}:</b></p>
+<ol>{steps}</ol>
+<p><b>{tr('script_format')}:</b></p>
 <pre>
 # -*- coding: utf-8 -*-
 \"\"\"
 My Custom Script
-{'Descrição' if lang == 'pt_BR' else 'Description'}: This script does something useful
+{description_label}: This script does something useful
 \"\"\"
 
-from qgis.PyQt.QtWidgets import QMessageBox
 from qgis.core import QgsProject
 
 def main():
-    print("🚀 {'Iniciando script...' if lang == 'pt_BR' else 'Starting script...'}")
-    
-    project = QgsProject.instance()
-    layer_count = len(project.mapLayers())
-    
-    QMessageBox.information(
-        None, 
-        "Script Info", 
-        f"Project has {{layer_count}} layers"
-    )
-    
-    print("✅ {'Concluído!' if lang == 'pt_BR' else 'Completed!'}")
-        
+    layers = QgsProject.instance().mapLayers()
+    print(f"Project has {{len(layers)}} layers")
+
 if __name__ == "__main__":
     main()
 </pre>
-<p><i>For more information and examples, visit the plugin documentation.</i></p>
-        """
-    
-        dialog = QDialog()
+<p><a href="https://github.com/TiagoJoseMS/script-manager">github.com/TiagoJoseMS/script-manager</a></p>
+"""
+        dialog = QDialog(self.iface.mainWindow())
         dialog.setWindowTitle(tr('about'))
-        dialog.resize(650, 550)
-        dialog.setMinimumSize(650, 550)
-        
-        layout = QVBoxLayout()
-        
+        dialog.resize(650, 560)
+        layout = QVBoxLayout(dialog)
         label = QLabel(info_text)
-        label.setTextFormat(QtCompat.get_rich_text())
+        label.setTextFormat(Qt.TextFormat.RichText)
         label.setWordWrap(True)
-        
+        label.setOpenExternalLinks(True)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         scroll = QScrollArea()
         scroll.setWidget(label)
         scroll.setWidgetResizable(True)
-        
         ok_button = QPushButton("OK")
-        ok_button.setFixedSize(80, 30)
         ok_button.clicked.connect(dialog.accept)
-        
-        button_layout = QHBoxLayout()
-        button_layout.addStretch()
-        button_layout.addWidget(ok_button)
-        button_layout.addStretch()
-        
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(ok_button)
+        row.addStretch()
         layout.addWidget(scroll)
-        layout.addLayout(button_layout)
-        dialog.setLayout(layout)
-        
-        QtCompat.exec_dialog(dialog)
+        layout.addLayout(row)
+        dialog.exec()
 
 
 def classFactory(iface):
