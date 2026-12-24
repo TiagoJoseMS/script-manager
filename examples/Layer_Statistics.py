@@ -1,40 +1,40 @@
 # -*- coding: utf-8 -*-
 """
 Layer Statistics Tool
-Description: Analyzes project layers and generates comprehensive statistics including feature counts, geometry types, and data summaries
+Description: Analyzes project layers and generates statistics (feature counts, geometry types, data summaries)
 """
 
 from qgis.PyQt.QtWidgets import QMessageBox, QDialog, QVBoxLayout, QTextEdit, QPushButton, QLabel
 from qgis.PyQt.QtCore import QT_VERSION_STR
 from qgis.PyQt.QtGui import QFont
 
-QT_VERSION = int(QT_VERSION_STR.split('.')[0])
-
 from qgis.core import (
-    QgsProject, QgsVectorLayer, QgsRasterLayer, 
+    QgsProject, QgsVectorLayer, QgsRasterLayer,
     QgsWkbTypes, QgsMessageLog, Qgis
 )
 from qgis.utils import iface
 import time
 from datetime import datetime
 
+QT_VERSION = int(QT_VERSION_STR.split('.')[0])
+
 
 class LayerStatisticsDialog(QDialog):
     """Dialog to display layer statistics in a formatted window"""
-    
+
     def __init__(self, statistics_text, parent=None):
         super().__init__(parent)
         self.statistics_text = statistics_text
         self.setup_ui()
-    
+
     def setup_ui(self):
         """Setup the dialog user interface"""
         self.setWindowTitle("📊 Layer Statistics Report")
         self.setModal(False)
         self.resize(600, 500)
-        
+
         layout = QVBoxLayout()
-        
+
         # Title
         title = QLabel("📊 Project Layer Statistics")
         title_font = QFont()
@@ -43,7 +43,7 @@ class LayerStatisticsDialog(QDialog):
         title.setFont(title_font)
         title.setStyleSheet("color: #2E86AB; margin-bottom: 10px;")
         layout.addWidget(title)
-        
+
         # Statistics text area
         self.text_area = QTextEdit()
         self.text_area.setReadOnly(True)
@@ -60,7 +60,7 @@ class LayerStatisticsDialog(QDialog):
             }
         """)
         layout.addWidget(self.text_area)
-        
+
         # Close button
         close_btn = QPushButton("✅ Close")
         close_btn.clicked.connect(self.accept)
@@ -78,9 +78,9 @@ class LayerStatisticsDialog(QDialog):
             }
         """)
         layout.addWidget(close_btn)
-        
+
         self.setLayout(layout)
-    
+
     def exec_dialog(self):
         """Show the dialog modally"""
         return self.exec()
@@ -118,14 +118,14 @@ def analyze_vector_layer(layer):
         'fields_count': len(layer.fields()),
         'extent': layer.extent()
     }
-    
+
     # Get field information
     fields_info = []
     for field in layer.fields():
         field_info = f"{field.name()} ({field.typeName()})"
         fields_info.append(field_info)
     stats['fields'] = fields_info
-    
+
     return stats
 
 
@@ -143,26 +143,26 @@ def analyze_raster_layer(layer):
         'source': layer.source(),
         'extent': layer.extent()
     }
-    
+
     return stats
 
 
 def generate_statistics_report():
     """Generate comprehensive project statistics"""
     start_time = time.time()
-    
+
     # Get all layers from project
     project = QgsProject.instance()
     layers = project.mapLayers()
-    
+
     if not layers:
         return "❌ No layers found in the current project."
-    
+
     # Initialize counters
     vector_layers = []
     raster_layers = []
     total_features = 0
-    
+
     # Analyze each layer
     for layer_id, layer in layers.items():
         if isinstance(layer, QgsVectorLayer):
@@ -172,7 +172,7 @@ def generate_statistics_report():
         elif isinstance(layer, QgsRasterLayer):
             layer_stats = analyze_raster_layer(layer)
             raster_layers.append(layer_stats)
-    
+
     # Generate report
     report_lines = []
     report_lines.append("=" * 80)
@@ -182,7 +182,7 @@ def generate_statistics_report():
     report_lines.append(f"Qt Version: {QT_VERSION}")
     report_lines.append(f"Project: {project.baseName() or 'Untitled Project'}")
     report_lines.append("")
-    
+
     # Summary statistics
     report_lines.append("📋 SUMMARY")
     report_lines.append("-" * 40)
@@ -191,12 +191,12 @@ def generate_statistics_report():
     report_lines.append(f"Raster Layers: {len(raster_layers)}")
     report_lines.append(f"Total Features: {total_features:,}")
     report_lines.append("")
-    
+
     # Vector layers details
     if vector_layers:
         report_lines.append("🗺️ VECTOR LAYERS")
         report_lines.append("-" * 40)
-        
+
         for i, layer_stats in enumerate(vector_layers, 1):
             report_lines.append(f"{i}. {layer_stats['name']}")
             report_lines.append(f"   Geometry: {layer_stats['geometry_type']}")
@@ -204,45 +204,45 @@ def generate_statistics_report():
             report_lines.append(f"   Fields: {layer_stats['fields_count']}")
             report_lines.append(f"   CRS: {layer_stats['crs']} ({layer_stats['crs_description']})")
             report_lines.append(f"   Provider: {layer_stats['provider']}")
-            
+
             # Show field details for smaller field counts
             if layer_stats['fields_count'] <= 10:
                 report_lines.append(f"   Field Details: {', '.join(layer_stats['fields'])}")
             else:
                 report_lines.append(f"   Field Details: {layer_stats['fields_count']} fields (too many to display)")
-            
+
             # Extent information
             extent = layer_stats['extent']
             report_lines.append(f"   Extent: X({extent.xMinimum():.2f}, {extent.xMaximum():.2f}) "
-                              f"Y({extent.yMinimum():.2f}, {extent.yMaximum():.2f})")
+                                f"Y({extent.yMinimum():.2f}, {extent.yMaximum():.2f})")
             report_lines.append("")
-    
+
     # Raster layers details
     if raster_layers:
         report_lines.append("🖼️ RASTER LAYERS")
         report_lines.append("-" * 40)
-        
+
         for i, layer_stats in enumerate(raster_layers, 1):
             report_lines.append(f"{i}. {layer_stats['name']}")
             report_lines.append(f"   Dimensions: {layer_stats['width']} x {layer_stats['height']} pixels")
             report_lines.append(f"   Bands: {layer_stats['band_count']}")
             report_lines.append(f"   CRS: {layer_stats['crs']} ({layer_stats['crs_description']})")
             report_lines.append(f"   Provider: {layer_stats['provider']}")
-            
+
             # Extent information
             extent = layer_stats['extent']
             report_lines.append(f"   Extent: X({extent.xMinimum():.2f}, {extent.xMaximum():.2f}) "
-                              f"Y({extent.yMinimum():.2f}, {extent.yMaximum():.2f})")
+                                f"Y({extent.yMinimum():.2f}, {extent.yMaximum():.2f})")
             report_lines.append("")
-    
+
     # Performance information
     processing_time = time.time() - start_time
     report_lines.append("⚡ PERFORMANCE")
     report_lines.append("-" * 40)
     report_lines.append(f"Analysis completed in: {processing_time:.3f} seconds")
-    report_lines.append(f"Average processing per layer: {(processing_time/len(layers)):.3f} seconds")
+    report_lines.append(f"Average processing per layer: {(processing_time / len(layers)):.3f} seconds")
     report_lines.append("")
-    
+
     # Geometry type summary for vector layers
     if vector_layers:
         geometry_summary = {}
@@ -252,17 +252,17 @@ def generate_statistics_report():
                 geometry_summary[geom_type] += 1
             else:
                 geometry_summary[geom_type] = 1
-        
+
         report_lines.append("📐 GEOMETRY TYPE SUMMARY")
         report_lines.append("-" * 40)
         for geom_type, count in geometry_summary.items():
             report_lines.append(f"{geom_type}: {count} layer(s)")
         report_lines.append("")
-    
+
     report_lines.append("=" * 80)
     report_lines.append("Report completed successfully! 🎉")
     report_lines.append("=" * 80)
-    
+
     return "\n".join(report_lines)
 
 
@@ -271,56 +271,56 @@ def main():
     try:
         # Show initial message
         iface.messageBar().pushMessage(
-            "Layer Statistics", 
-            "🔄 Analyzing project layers...", 
-            level=Qgis.MessageLevel.Info, 
+            "Layer Statistics",
+            "🔄 Analyzing project layers...",
+            level=Qgis.MessageLevel.Info,
             duration=2
         )
-        
+
         # Generate statistics
         statistics_report = generate_statistics_report()
-        
+
         # Display results in a dialog
         dialog = LayerStatisticsDialog(statistics_report, iface.mainWindow())
         dialog.exec_dialog()
-        
+
         # Log success
         QgsMessageLog.logMessage(
-            "Layer statistics analysis completed successfully", 
-            "Layer Statistics", 
+            "Layer statistics analysis completed successfully",
+            "Layer Statistics",
             Qgis.MessageLevel.Success
         )
-        
+
         # Show completion message
         iface.messageBar().pushMessage(
-            "Layer Statistics", 
-            "✅ Analysis completed! Report displayed in dialog.", 
-            level=Qgis.MessageLevel.Success, 
+            "Layer Statistics",
+            "✅ Analysis completed! Report displayed in dialog.",
+            level=Qgis.MessageLevel.Success,
             duration=2
         )
-        
+
     except Exception as e:
         error_msg = f"❌ Error during layer analysis: {str(e)}"
-        
+
         # Show error in message bar
         iface.messageBar().pushMessage(
-            "Layer Statistics", 
-            error_msg, 
-            level=Qgis.MessageLevel.Critical, 
+            "Layer Statistics",
+            error_msg,
+            level=Qgis.MessageLevel.Critical,
             duration=5
         )
-        
+
         # Log detailed error
         QgsMessageLog.logMessage(
-            f"Layer Statistics Error: {str(e)}", 
-            "Layer Statistics", 
+            f"Layer Statistics Error: {str(e)}",
+            "Layer Statistics",
             Qgis.MessageLevel.Critical
         )
-        
+
         # Show error dialog
         QMessageBox.critical(
-            None, 
-            "Layer Statistics Error", 
+            None,
+            "Layer Statistics Error",
             f"An error occurred during analysis:\n\n{str(e)}\n\nCheck the QGIS message log for more details."
         )
 
