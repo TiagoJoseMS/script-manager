@@ -35,6 +35,7 @@ QT_VERSION = int(QT_VERSION_STR.split('.')[0])
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_TAG = "Script Manager"
 SETTINGS_KEY = "ScriptManager/scripts_dir"
+MIGRATED_KEY = "ScriptManager/legacy_migrated"
 USER_ROLE = Qt.ItemDataRole.UserRole
 
 
@@ -113,14 +114,20 @@ TRANSLATIONS = {
         'error_opening_folder': 'Could not open the folder',
         'output_captured': 'Output of {name}',
         'risk_title': 'Potentially risky operations',
-        'risk_intro': 'This script uses operations that can change files, run external programs or execute dynamic code:',
+        'risk_intro': (
+            'This script uses operations that can change files, run external programs or execute dynamic '
+            'code:'
+        ),
         'risk_question': 'Do you want to run it anyway?',
         'risk_line': 'Line {line}: {name}()',
         'syntax_error': 'syntax error',
         'syntax_error_desc': 'This script cannot be run because it has a syntax error:',
         'folder_dialog_title': 'Scripts Folder',
         'folder_current': 'Scripts are read from this folder:',
-        'folder_hint': 'The default folder is inside your QGIS profile, so your scripts are kept when the plugin is updated.',
+        'folder_hint': (
+            'The default folder is inside your QGIS profile, so your scripts are kept when the plugin is '
+            'updated.'
+        ),
         'folder_change': 'Change...',
         'folder_default': 'Restore Default',
         'folder_choose': 'Choose the scripts folder',
@@ -137,15 +144,24 @@ TRANSLATIONS = {
         'tooltip_folder_settings': 'Choose where the scripts are stored',
         'tooltip_about': 'Information about Script Manager',
         'about_subtitle': 'Organize, check and run PyQGIS scripts',
-        'about_description': 'Script Manager lists the PyQGIS scripts of a folder, shows their descriptions and runs them inside QGIS, capturing print() output and errors.',
+        'about_description': (
+            'Script Manager lists the PyQGIS scripts of a folder, shows their descriptions and runs them '
+            'inside QGIS, capturing print() output and errors.'
+        ),
         'key_features': 'Features',
         'feature_browser': '<b>Script Browser:</b> descriptions, real-time output console and detailed error messages',
         'feature_quick': '<b>Quick Access:</b> run scripts straight from the menu; subfolders become submenus',
         'feature_monitor': '<b>Automatic monitoring:</b> new and changed scripts are detected automatically',
-        'feature_check': '<b>Risk check:</b> warns before running scripts that change files, run external programs or execute dynamic code',
+        'feature_check': (
+            '<b>Risk check:</b> warns before running scripts that change files, run external programs or '
+            'execute dynamic code'
+        ),
         'feature_errors': '<b>Error handling:</b> errors are caught and reported without closing QGIS',
         'feature_folder': '<b>Configurable folder:</b> by default in your QGIS profile, kept across plugin updates',
-        'note_trust': 'Scripts run with the same permissions as QGIS. The risk check is a warning, not a sandbox: only run scripts you trust.',
+        'note_trust': (
+            'Scripts run with the same permissions as QGIS. The risk check is a warning, not a sandbox: '
+            'only run scripts you trust.'
+        ),
         'scripts_location': 'Scripts folder',
         'currently_loaded': 'Scripts loaded',
         'getting_started': 'Getting started',
@@ -195,14 +211,20 @@ TRANSLATIONS = {
         'error_opening_folder': 'Não foi possível abrir a pasta',
         'output_captured': 'Saída de {name}',
         'risk_title': 'Operações potencialmente arriscadas',
-        'risk_intro': 'Este script usa operações que podem alterar arquivos, executar programas externos ou executar código dinâmico:',
+        'risk_intro': (
+            'Este script usa operações que podem alterar arquivos, executar programas externos ou executar '
+            'código dinâmico:'
+        ),
         'risk_question': 'Deseja executá-lo mesmo assim?',
         'risk_line': 'Linha {line}: {name}()',
         'syntax_error': 'erro de sintaxe',
         'syntax_error_desc': 'Este script não pode ser executado porque tem um erro de sintaxe:',
         'folder_dialog_title': 'Pasta de Scripts',
         'folder_current': 'Os scripts são lidos desta pasta:',
-        'folder_hint': 'A pasta padrão fica no seu perfil do QGIS, então seus scripts são mantidos quando o plugin é atualizado.',
+        'folder_hint': (
+            'A pasta padrão fica no seu perfil do QGIS, então seus scripts são mantidos quando o plugin é '
+            'atualizado.'
+        ),
         'folder_change': 'Alterar...',
         'folder_default': 'Restaurar Padrão',
         'folder_choose': 'Escolha a pasta de scripts',
@@ -219,20 +241,37 @@ TRANSLATIONS = {
         'tooltip_folder_settings': 'Escolher onde os scripts ficam guardados',
         'tooltip_about': 'Informações sobre o Gerenciador de Scripts',
         'about_subtitle': 'Organize, verifique e execute scripts PyQGIS',
-        'about_description': 'O Gerenciador de Scripts lista os scripts PyQGIS de uma pasta, mostra suas descrições e os executa dentro do QGIS, capturando a saída de print() e os erros.',
+        'about_description': (
+            'O Gerenciador de Scripts lista os scripts PyQGIS de uma pasta, mostra suas descrições e os '
+            'executa dentro do QGIS, capturando a saída de print() e os erros.'
+        ),
         'key_features': 'Recursos',
-        'feature_browser': '<b>Navegador de Scripts:</b> descrições, console de saída em tempo real e mensagens de erro detalhadas',
+        'feature_browser': (
+            '<b>Navegador de Scripts:</b> descrições, console de saída em tempo real e mensagens de erro '
+            'detalhadas'
+        ),
         'feature_quick': '<b>Acesso Rápido:</b> execute scripts direto do menu; subpastas viram submenus',
         'feature_monitor': '<b>Monitoramento automático:</b> scripts novos e alterados são detectados automaticamente',
-        'feature_check': '<b>Verificação de risco:</b> avisa antes de executar scripts que alteram arquivos, executam programas externos ou executam código dinâmico',
+        'feature_check': (
+            '<b>Verificação de risco:</b> avisa antes de executar scripts que alteram arquivos, executam '
+            'programas externos ou executam código dinâmico'
+        ),
         'feature_errors': '<b>Tratamento de erros:</b> os erros são capturados e informados sem fechar o QGIS',
-        'feature_folder': '<b>Pasta configurável:</b> por padrão no seu perfil do QGIS, mantida entre atualizações do plugin',
-        'note_trust': 'Os scripts rodam com as mesmas permissões do QGIS. A verificação de risco é um aviso, não um isolamento: execute apenas scripts de confiança.',
+        'feature_folder': (
+            '<b>Pasta configurável:</b> por padrão no seu perfil do QGIS, mantida entre atualizações do '
+            'plugin'
+        ),
+        'note_trust': (
+            'Os scripts rodam com as mesmas permissões do QGIS. A verificação de risco é um aviso, não um '
+            'isolamento: execute apenas scripts de confiança.'
+        ),
         'scripts_location': 'Pasta de scripts',
         'currently_loaded': 'Scripts carregados',
         'getting_started': 'Como começar',
         'getting_started_1': 'Coloque seus arquivos .py na pasta de scripts (subpastas viram categorias).',
-        'getting_started_2': 'Use o "Navegador de Scripts" para ler as descrições e executar scripts com captura de saída.',
+        'getting_started_2': (
+            'Use o "Navegador de Scripts" para ler as descrições e executar scripts com captura de saída.'
+        ),
         'getting_started_3': 'Use o "Acesso Rápido" para executar um script direto do menu.',
         'getting_started_4': 'Inclua uma linha "Descrição:" na docstring para descrever o script.',
         'script_format': 'Exemplo de formato de script',
@@ -245,7 +284,7 @@ def _detect_language():
     try:
         locale = QgsApplication.locale() or ''
     except Exception:
-        pass
+        locale = ''
     if not locale:
         try:
             locale = QgsSettings().value('locale/userLocale', '', type=str) or ''
@@ -890,6 +929,8 @@ class ScriptManager:
         legacy = os.path.join(PLUGIN_DIR, 'scripts')
         if not os.path.isdir(legacy) or os.path.abspath(legacy) == os.path.abspath(self.scripts_dir):
             return 0
+        if QgsSettings().value(MIGRATED_KEY, False, type=bool):
+            return 0
         copied = 0
         for dirpath, _, filenames in os.walk(legacy):
             for filename in filenames:
@@ -902,6 +943,7 @@ class ScriptManager:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 shutil.copy2(source, target)
                 copied += 1
+        QgsSettings().setValue(MIGRATED_KEY, True)
         return copied
 
     def _copy_examples(self):
